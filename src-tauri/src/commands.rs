@@ -148,6 +148,18 @@ const MAX_STUN_SERVERS: usize = 4;
 const MAX_DEVICE_LABEL_CHARS: usize = 48;
 const MAX_SYNC_GROUP_NAME_CHARS: usize = 48;
 const FILE_CHUNK_SIZE: usize = 8 * 1024;
+/// Disk buffering for file transfers, so each 8 KiB chunk is not its own
+/// read or write call.
+const FILE_IO_BUFFER_BYTES: usize = 1024 * 1024;
+/// Bytes the sender keeps queued in the data channel, including data in
+/// flight and not yet acknowledged. It must cover the bandwidth-delay product:
+/// 512 KiB capped a ~100 ms internet path near 5 MB/s.
+const FILE_SEND_HIGH_WATER: usize = 1024 * 1024;
+/// Refill the data channel once its queue drains to this level.
+const FILE_SEND_LOW_WATER: usize = 512 * 1024;
+/// At most this often a transfer reports progress to the UI. Reporting every
+/// chunk sent ~18,000 events for a 146 MB file.
+const FILE_PROGRESS_INTERVAL_MS: u64 = 200;
 const MAX_ACTIVE_FILE_TRANSFERS: usize = 8;
 const FILE_GRANT_TTL_SECS: u64 = 60;
 const DEFAULT_FILE_TRANSFER_TIMEOUT_MINUTES: u64 = 60;

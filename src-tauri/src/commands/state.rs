@@ -320,6 +320,8 @@ pub struct TransferDto {
     pub peer_label: String,
     pub direction: String,
     pub status: String,
+    /// Local source path for outgoing desktop transfers, shown in History.
+    pub path: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -423,7 +425,9 @@ pub struct ReceiverWriteState {
     pub(crate) next_index: u64,
     pub(crate) content_key: [u8; 32],
     pub(crate) nonce_prefix: [u8; FILE_NONCE_PREFIX_LEN],
-    pub(crate) file: Option<tokio::fs::File>,
+    pub(crate) file: Option<tokio::io::BufWriter<tokio::fs::File>>,
+    /// When the UI was last told about receive progress (throttled).
+    pub(crate) last_progress_emit: Option<std::time::Instant>,
     /// Desktop destinations are ordinary paths. Mobile save dialogs can
     /// return provider URIs, which are copied to only after verification.
     pub(crate) final_path: Option<PathBuf>,

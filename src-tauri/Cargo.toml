@@ -83,3 +83,6 @@ zbus-secret-service-keyring-store = { version = "1.0.0", features = ["crypto-rus
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-native-keyring-store = "1.1.0"
+
+[patch.crates-io]
+webrtc-sctp = { path = "vendor/webrtc-sctp" }

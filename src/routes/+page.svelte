@@ -295,6 +295,7 @@
     peer_label: string;
     direction: string;
     status: string;
+    path?: string | null;
   }
   interface FileOfferDto {
     session_id: string;
@@ -808,7 +809,7 @@
           total: transfer.size,
           status: terminal ? existing.status : transfer.status,
           message: existing ? existing.message : "Waiting for recipient",
-          path: existing?.path,
+          path: existing?.path ?? transfer.path ?? undefined,
           started_at: existing?.started_at ?? Date.now(),
           completed_at: existing?.completed_at,
         },

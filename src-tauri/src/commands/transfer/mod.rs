@@ -451,6 +451,10 @@ pub async fn start_file_send(
         None => pick_file_for_send(&app)?,
     };
     let (path, file_name, size) = inspect_selected_file(&app, selected)?;
+    let display_path = match &path {
+        FilePath::Path(local) => Some(local.to_string_lossy().into_owned()),
+        FilePath::Url(_) => None,
+    };
     let recipient = parse_device_id(&recipient_id)?;
     {
         let settings = state.settings.lock().await;
@@ -596,6 +600,7 @@ pub async fn start_file_send(
         peer_label: recipient_label,
         direction: "outgoing".to_string(),
         status: "waiting".to_string(),
+        path: display_path,
     })
 }
 
@@ -978,7 +983,8 @@ pub async fn accept_file_transfer(
             next_index: 0,
             content_key: pending.content_key,
             nonce_prefix: pending.nonce_prefix,
-            file: Some(file),
+            file: Some(tokio::io::BufWriter::with_capacity(FILE_IO_BUFFER_BYTES, file)),
+            last_progress_emit: None,
             final_path,
             final_destination,
             part_path: part_path.clone(),
@@ -1043,6 +1049,7 @@ pub async fn accept_file_transfer(
         peer_label,
         direction: "incoming".to_string(),
         status: "connecting".to_string(),
+        path: None,
     })
 }
 

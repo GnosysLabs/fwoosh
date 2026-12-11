@@ -2,6 +2,7 @@
 
 use super::*;
 use tauri_plugin_fs::{FsExt, OpenOptions};
+use ::webrtc::api::setting_engine::SettingEngine;
 
 pub(crate) struct IceCandidateDiagnostics {
     pub(crate) gathering_complete: bool,
@@ -94,6 +95,7 @@ pub(crate) async fn new_peer_connection(
     let api = APIBuilder::new()
         .with_media_engine(media)
         .with_interceptor_registry(registry)
+        .with_setting_engine(file_setting_engine())
         .build();
     let config = RTCConfiguration {
         ice_servers: vec![RTCIceServer {
@@ -106,6 +108,19 @@ pub(crate) async fn new_peer_connection(
         .await
         .map(Arc::new)
         .map_err(|e| e.to_string())
+}
+
+/// SCTP receive window for file transfers. The webrtc-rs default (1 MiB)
+/// caps a ~100 ms internet path at about 10 MB/s even with no loss; 8 MiB
+/// leaves room for fast long-distance links. The setting also raises the
+/// advertised max message size, which is harmless: received frames are
+/// still bounded by MAX_FILE_FRAME_BYTES.
+pub(crate) const FILE_SCTP_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
+
+pub(crate) fn file_setting_engine() -> SettingEngine {
+    let mut se = SettingEngine::default();
+    se.set_sctp_max_message_size_can_receive(FILE_SCTP_RECEIVE_WINDOW);
+    se
 }
 
 pub(crate) fn install_peer_state_handler(
@@ -273,8 +288,26 @@ pub(crate) async fn send_file_over_channel(
         .map_err(|e| format!("Could not open source file: {e}"))?;
     #[cfg(target_os = "ios")]
     let _source_security_scope = IosSecurityScope::after_open(&app, payload.path.clone());
-    let mut file = tokio::fs::File::from_std(source);
+    let mut file = tokio::io::BufReader::with_capacity(
+        FILE_IO_BUFFER_BYTES,
+        tokio::fs::File::from_std(source),
+    );
     let cipher = XChaCha20Poly1305::new(&payload.content_key.into());
+    // Wake the sender as soon as the queue drains instead of polling, so the
+    // channel never sits idle on a fast link.
+    let drained = Arc::new(tokio::sync::Notify::new());
+    dc.set_buffered_amount_low_threshold(FILE_SEND_LOW_WATER).await;
+    {
+        let drained = drained.clone();
+        dc.on_buffered_amount_low(Box::new(move || {
+            let drained = drained.clone();
+            Box::pin(async move {
+                drained.notify_one();
+            })
+        }))
+        .await;
+    }
+    let mut last_progress_emit: Option<std::time::Instant> = None;
     let mut buf = vec![0u8; FILE_CHUNK_SIZE];
     let mut index = 0u64;
     let mut sent = 0u64;
@@ -301,13 +334,18 @@ pub(crate) async fn send_file_over_channel(
         let frame =
             postcard::to_allocvec(&FileFrame::Chunk { index, ct }).map_err(|e| e.to_string())?;
         let wait_started = std::time::Instant::now();
-        while dc.buffered_amount().await > 512 * 1024 {
+        while dc.buffered_amount().await > FILE_SEND_HIGH_WATER {
             if wait_started.elapsed()
                 > std::time::Duration::from_secs(FILE_BACKPRESSURE_TIMEOUT_SECS)
             {
                 return Err("file transfer stalled".to_string());
             }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            // The timeout is a fallback in case a notification is missed.
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                drained.notified(),
+            )
+            .await;
         }
         dc.send(&Bytes::from(frame))
             .await
@@ -316,6 +354,9 @@ pub(crate) async fn send_file_over_channel(
         hasher.update(&buf[..n]);
         sent += n as u64;
         index += 1;
+        if !progress_due(&mut last_progress_emit, sent == payload.total) {
+            continue;
+        }
         let _ = app.emit(
             "file-transfer-progress",
             FileTransferProgressDto {
@@ -397,6 +438,10 @@ pub(crate) async fn handle_file_frame(
             guard.hasher.update(&pt);
             guard.received += pt.len() as u64;
             guard.next_index += 1;
+            let finished = guard.received == guard.total;
+            if !progress_due(&mut guard.last_progress_emit, finished) {
+                return Ok(());
+            }
             let _ = app.emit(
                 "file-transfer-progress",
                 FileTransferProgressDto {
@@ -485,6 +530,20 @@ pub(crate) async fn handle_file_frame(
             Ok(())
         }
     }
+}
+
+/// Throttles progress events so the webview is not flooded with one event per
+/// chunk. Always reports the first and final update.
+pub(crate) fn progress_due(last: &mut Option<std::time::Instant>, finished: bool) -> bool {
+    let now = std::time::Instant::now();
+    let due = finished
+        || last.is_none_or(|t| {
+            now.duration_since(t) >= std::time::Duration::from_millis(FILE_PROGRESS_INTERVAL_MS)
+        });
+    if due {
+        *last = Some(now);
+    }
+    due
 }
 
 pub(crate) fn file_chunk_nonce(
@@ -982,5 +1041,191 @@ pub(crate) async fn cleanup_transfer_record(record: Option<TransferRecord>) {
             let _ = outgoing.peer.close().await;
         }
         Some(TransferRecord::PendingIncoming(_)) | Some(TransferRecord::AcceptingIncoming(_)) | None => {}
+    }
+}
+
+#[cfg(test)]
+mod throughput_bench {
+    //! Benchmarks of the file data path over a real webrtc-rs data channel,
+    //! on a simulated network with configurable one-way delay and loss.
+    //! Run with:
+    //! `BENCH_DELAY_MS=5 BENCH_LOSS_PER_MILLE=10 cargo test --release throughput_bench -- --ignored --nocapture`
+    use super::*;
+    use ::webrtc::util::vnet::net::{Net, NetConfig};
+    use ::webrtc::util::vnet::router::{Router, RouterConfig};
+
+    fn env_num(name: &str, default: u64) -> u64 {
+        std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    }
+
+    async fn vnet_peer(
+        wan: &Arc<Mutex<Router>>,
+        ip: &str,
+    ) -> Arc<RTCPeerConnection> {
+        let net = Arc::new(Net::new(Some(NetConfig {
+            static_ips: vec![ip.to_owned()],
+            ..Default::default()
+        })));
+        let nic = net.get_nic().unwrap();
+        wan.lock().await.add_net(Arc::clone(&nic)).await.unwrap();
+        nic.lock().await.set_router(Arc::clone(wan)).await.unwrap();
+        let mut se = if std::env::var("BENCH_DEFAULT_RWND").is_ok() {
+            SettingEngine::default()
+        } else {
+            file_setting_engine()
+        };
+        se.set_vnet(Some(net));
+        let mut media = MediaEngine::default();
+        media.register_default_codecs().unwrap();
+        let api = APIBuilder::new()
+            .with_media_engine(media)
+            .with_setting_engine(se)
+            .build();
+        Arc::new(api.new_peer_connection(RTCConfiguration::default()).await.unwrap())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore]
+    async fn loopback_file_throughput() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let total = env_num("BENCH_MB", 16) as usize * 1024 * 1024;
+        let chunk = env_num("BENCH_CHUNK", FILE_CHUNK_SIZE as u64) as usize;
+        let high = env_num("BENCH_HIGH", FILE_SEND_HIGH_WATER as u64) as usize;
+        let delay = env_num("BENCH_DELAY_MS", 0);
+        let loss = env_num("BENCH_LOSS_PER_MILLE", 0);
+        println!("chunk={chunk} high={high} one-way delay={delay}ms loss={loss}/1000");
+
+        let wan = Arc::new(Mutex::new(
+            Router::new(RouterConfig {
+                cidr: "1.2.3.0/24".to_owned(),
+                min_delay: std::time::Duration::from_millis(delay),
+                queue_size: 100_000,
+                ..Default::default()
+            })
+            .unwrap(),
+        ));
+        if loss > 0 {
+            let counter = AtomicU64::new(0);
+            wan.lock()
+                .await
+                .add_chunk_filter(Box::new(move |_c| {
+                    // deterministic loss: drop every Nth packet
+                    let n = counter.fetch_add(1, Ordering::Relaxed);
+                    n % (1000 / loss) != 0 || n < 200
+                }))
+                .await;
+        }
+        let a = vnet_peer(&wan, "1.2.3.4").await;
+        let b = vnet_peer(&wan, "1.2.3.5").await;
+        wan.lock().await.start().await.unwrap();
+        let dc = a.create_data_channel("bench", None).await.unwrap();
+
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<usize>(1);
+        let key = [7u8; 32];
+        b.on_data_channel(Box::new(move |rdc: Arc<RTCDataChannel>| {
+            let done_tx = done_tx.clone();
+            let received = Arc::new(AtomicU64::new(0));
+            Box::pin(async move {
+                rdc.on_message(Box::new(move |msg: DataChannelMessage| {
+                    let done_tx = done_tx.clone();
+                    let received = received.clone();
+                    Box::pin(async move {
+                        let frame: FileFrame = postcard::from_bytes(&msg.data).unwrap();
+                        if let FileFrame::Chunk { index, ct } = frame {
+                            let cipher = XChaCha20Poly1305::new(&key.into());
+                            let pt = cipher
+                                .decrypt(
+                                    &XNonce::from(file_chunk_nonce(&[1u8; 16], index)),
+                                    Payload { msg: &ct, aad: &file_chunk_aad("s", index) },
+                                )
+                                .unwrap();
+                            let got = received.fetch_add(pt.len() as u64, Ordering::Relaxed)
+                                + pt.len() as u64;
+                            if got as usize >= total {
+                                let _ = done_tx.send(got as usize).await;
+                            }
+                        }
+                    })
+                }));
+            })
+        }));
+
+        let (open_tx, mut open_rx) = tokio::sync::mpsc::channel::<()>(1);
+        dc.on_open(Box::new(move || {
+            let open_tx = open_tx.clone();
+            Box::pin(async move {
+                let _ = open_tx.send(()).await;
+            })
+        }));
+
+        let offer = a.create_offer(None).await.unwrap();
+        let mut ga = a.gathering_complete_promise().await;
+        a.set_local_description(offer).await.unwrap();
+        let _ = ga.recv().await;
+        b.set_remote_description(a.local_description().await.unwrap()).await.unwrap();
+        let answer = b.create_answer(None).await.unwrap();
+        let mut gb = b.gathering_complete_promise().await;
+        b.set_local_description(answer).await.unwrap();
+        let _ = gb.recv().await;
+        a.set_remote_description(b.local_description().await.unwrap()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(30), open_rx.recv())
+            .await
+            .expect("channel did not open")
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let sender = {
+            let dc = dc.clone();
+            tokio::spawn(async move {
+                let data = vec![0x5au8; total];
+                send_chunks(&dc, &data, &key, chunk, high).await;
+            })
+        };
+        let got = tokio::time::timeout(std::time::Duration::from_secs(600), done_rx.recv())
+            .await
+            .expect("timed out")
+            .unwrap();
+        sender.await.unwrap();
+        let secs = started.elapsed().as_secs_f64();
+        println!(
+            "RESULT: {} MB in {:.2}s = {:.2} MB/s",
+            got / (1024 * 1024),
+            secs,
+            got as f64 / secs / 1024.0 / 1024.0
+        );
+        let _ = a.close().await;
+        let _ = b.close().await;
+        let _ = wan.lock().await.stop().await;
+    }
+
+    async fn send_chunks(
+        dc: &Arc<RTCDataChannel>,
+        data: &[u8],
+        key: &[u8; 32],
+        size: usize,
+        high: usize,
+    ) {
+        let cipher = XChaCha20Poly1305::new(&(*key).into());
+        let started = std::time::Instant::now();
+        let mut last = 0u64;
+        for (index, chunk) in data.chunks(size).enumerate() {
+            let secs = started.elapsed().as_secs();
+            if secs >= last + 5 {
+                last = secs;
+                println!("  {secs}s sent {} KB", index * size / 1024);
+            }
+            let index = index as u64;
+            let ct = cipher
+                .encrypt(
+                    &XNonce::from(file_chunk_nonce(&[1u8; 16], index)),
+                    Payload { msg: chunk, aad: &file_chunk_aad("s", index) },
+                )
+                .unwrap();
+            let frame = postcard::to_allocvec(&FileFrame::Chunk { index, ct }).unwrap();
+            while dc.buffered_amount().await > high {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            dc.send(&Bytes::from(frame)).await.unwrap();
+        }
     }
 }
