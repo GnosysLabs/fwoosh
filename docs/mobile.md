@@ -69,6 +69,5 @@ npm run mobile:ios:build
 ```
 
 The generated native projects live under `src-tauri/gen/`. They are generated
-by the Tauri CLI after the platform prerequisites are present. The mobile CI
-workflow performs this initialization before each target build; signing and
-store submission remain release-environment responsibilities.
+by the Tauri CLI after the platform prerequisites are present. Signing and
+store submission are done locally on the build machine.

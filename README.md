@@ -68,7 +68,7 @@ validation, and a cross-device installed-app smoke test.
 | P2P file transfer (`commands/transfer/`) | WebRTC data channels; streamed encrypted chunks; configurable timeout |
 | Desktop shell (tray, hotkey, popup UI) | ✅ builds |
 | Mobile shell (Android / iOS) | Shared protocol core; responsive shell, QR scan, secure storage, file picker streaming, and target CI are wired |
-| CI / release pipeline | Tests plus cargo/npm audit in CI; Windows NSIS/MSI and unsigned macOS app/DMG publishing are wired, signing remains before public release |
+| Release builds | Built locally (no GitHub CI): Windows on the Windows PC, macOS Developer ID signed and notarized on the Mac |
 
 ## Threat model (honest)
 
@@ -179,6 +179,10 @@ This creates an ad-hoc-signed `.app` bundle and `.dmg` installer under
 structurally runnable on Apple Silicon, but it is not notarization: a Mac that
 downloads the app must still approve its first launch in Privacy & Security.
 
+Release builds for other people are Apple Silicon only and are Developer ID
+signed, notarized and stapled on the maintainer's Mac. See
+`HOW-TO-SIGN-MAC-APPS.md` in the parent folder there.
+
 ### Build Android and iOS
 
 See [mobile development](docs/mobile.md) for the Android and iOS prerequisites,
@@ -240,7 +244,6 @@ src-tauri/src/
     tests.rs             cross-module command regression tests
   lib.rs       desktop lifecycle, tray/Dock behavior, global hotkey, plugin setup
 src/routes/+page.svelte   the popup UI (Svelte + Tailwind)
-.github/workflows/        Release build/checksum workflow
 ```
 
 ## License
