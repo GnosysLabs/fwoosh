@@ -1,4 +1,10 @@
-//! Durable invitation, admin-approval, and pairing bootstrap commands.
+//! Link codes, admin approval, and pairing bootstrap commands.
+//!
+//! Every invitation is now single-use and short-lived. A device in the group
+//! shows a one-time link code (see `crate::link`); the new device types it,
+//! the two run SPAKE2 over the relay, and the host hands over the invitation
+//! encrypted under the agreed key. The authenticated join request, admin
+//! approval and roster grant that follow are unchanged.
 
 use super::*;
 
@@ -18,6 +24,16 @@ pub fn load_invitations_from_keychain() -> HashMap<String, InvitationRecord> {
         .invitations
         .into_iter()
         .filter(|invite| network::valid_id(&invite.id) && network::valid_id(&invite.network_id))
+        // Only short-lived link-code invitations survive. Reusable and
+        // temporary invitations from earlier versions stop working.
+        .filter(|invite| {
+            invite.expires_at.is_some_and(|expires_at| {
+                expires_at
+                    <= invite
+                        .created_at
+                        .saturating_add(crate::link::LINK_CODE_TTL_SECS)
+            })
+        })
         .map(|invite| (invite.id.clone(), invite))
         .collect()
 }
@@ -79,88 +95,246 @@ async fn remove_pairing_invitations(
     Ok(removed_ids.len())
 }
 
-pub(super) async fn current_network_identity(
-    state: &Arc<AppState>,
-) -> Result<(String, String), String> {
-    let settings = state.settings.lock().await;
-    let id = settings
-        .active_sync_group_id
-        .clone()
-        .ok_or_else(|| "group has no stable id".to_string())?;
-    let name = settings
-        .sync_groups
-        .iter()
-        .find(|group| group.id == id)
-        .map(|group| group.name.clone())
-        .ok_or_else(|| "active group metadata is missing".to_string())?;
-    Ok((id, name))
-}
-
-fn pairing_code_dto(state: &Arc<AppState>, invite: &InvitationRecord) -> PairingCodeDto {
-    PairingCodeDto {
-        uri: crate::pairing::build_network_uri(
-            &invite.id,
-            &state.device.signing_pub,
-            &state.device.x25519_pub,
-            &invite.secret,
-        ),
-        invite_id: invite.id.clone(),
-        network_id: invite.network_id.clone(),
-        expires_at: invite.expires_at,
-        is_permanent: invite.expires_at.is_none(),
-    }
-}
-
-pub(super) async fn issue_pairing_code(
+/// Create a single-use invitation that lives as long as a link code.
+async fn issue_link_invitation(
     state: &Arc<AppState>,
     network_id: &str,
-    expires_in_seconds: Option<u64>,
-    reuse_permanent: bool,
-) -> Result<PairingCodeDto, String> {
+) -> Result<InvitationRecord, String> {
     if !network::valid_id(network_id) {
         return Err("invalid sync group id".to_string());
     }
     let now = now_unix();
-
-    if expires_in_seconds.is_none() && reuse_permanent {
-        let invitations = state.invitations.lock().await;
-        if let Some(invite) = invitations.values().find(|invite| {
-            invite.network_id == network_id
-                && invite.expires_at.is_none()
-                && invite.is_active_at(now)
-        }) {
-            return Ok(pairing_code_dto(state, invite));
-        }
-    }
-
-    let expires_at = expires_in_seconds.map(|seconds| now.saturating_add(seconds.max(1)));
     let invite = InvitationRecord {
         id: network::new_id(),
         network_id: network_id.to_string(),
         secret: crate::pairing::random_secret(),
         created_at: now,
-        expires_at,
+        expires_at: Some(now.saturating_add(crate::link::LINK_CODE_TTL_SECS)),
         revoked_at: None,
     };
-    let dto = pairing_code_dto(state, &invite);
     {
         let mut invitations = state.invitations.lock().await;
         invitations.retain(|_, existing| existing.is_active_at(now));
         if invitations.len() >= MAX_DURABLE_INVITATIONS {
-            return Err("too many active invitations; revoke one first".to_string());
+            return Err("too many active link codes; wait for one to expire".to_string());
         }
         invitations.insert(invite.id.clone(), invite.clone());
     }
     persist_invitations(state).await?;
-    Ok(dto)
+    Ok(invite)
+}
+
+/// Stop answering the link code this device is showing. With `revoke`, its
+/// invitation is withdrawn too, so the code can't complete a join later.
+async fn stop_link_host(state: &Arc<AppState>, revoke: bool) {
+    let Some(host) = state.link_host.lock().await.take() else {
+        return;
+    };
+    let _ = host.stop.send(());
+    if revoke {
+        let _ = remove_pairing_invitations(state, vec![host.invite_id]).await;
+    }
+}
+
+enum LinkHostOutcome {
+    /// The invitation went to the first device that entered the code.
+    Answered,
+    /// Nobody entered the code before it expired.
+    Expired,
+    /// This device stopped showing the code.
+    Cancelled,
+    /// The first message on the topic wasn't a usable PAKE message.
+    Failed,
+}
+
+/// Show a new one-time link code for `network_id` and answer the first device
+/// that enters it. Replaces any code this device was already showing.
+pub(super) async fn start_link_code(
+    state: &Arc<AppState>,
+    app: tauri::AppHandle,
+    network_id: &str,
+) -> Result<PairingCodeDto, String> {
+    stop_link_host(state, true).await;
+    let invite = issue_link_invitation(state, network_id).await?;
+    start_invitation_subscribers(state, app.clone()).await;
+
+    let invitation_uri = crate::pairing::build_network_uri(
+        &invite.id,
+        &state.device.signing_pub,
+        &state.device.x25519_pub,
+        &invite.secret,
+    );
+    let code = crate::link::LinkCode::generate();
+    let topic = code.topic();
+    let (mut exchange, hello) = crate::link::HostExchange::new(&code, invitation_uri.into_bytes());
+    let base = state.ntfy_base.lock().await.clone();
+
+    let (relay_tx, mut relay_rx) = tokio::sync::mpsc::channel::<RelayMessage>(32);
+    let (sub_stop_tx, sub_stop_rx) = tokio::sync::oneshot::channel();
+    ntfy::spawn_subscriber(
+        ntfy::SubscribeConfig {
+            base: base.clone(),
+            topic: topic.clone(),
+            since: Some("all".to_string()),
+            status_tx: None,
+            reconnect_notify: None,
+        },
+        relay_tx,
+        sub_stop_rx,
+    );
+    if let Err(error) = ntfy::publish(&base, &topic, &hello.encode(), "link").await {
+        let _ = sub_stop_tx.send(());
+        let _ = remove_pairing_invitations(state, vec![invite.id.clone()]).await;
+        return Err(format!(
+            "Couldn't reach the relay to show a link code: {error}"
+        ));
+    }
+
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    *state.link_host.lock().await = Some(LinkHost {
+        invite_id: invite.id.clone(),
+        stop: stop_tx,
+    });
+    let expires_at = invite
+        .expires_at
+        .unwrap_or_else(|| now_unix().saturating_add(crate::link::LINK_CODE_TTL_SECS));
+
+    let task_state = state.clone();
+    let invite_id = invite.id.clone();
+    tokio::spawn(async move {
+        let deadline = tokio::time::sleep(std::time::Duration::from_secs(
+            expires_at.saturating_sub(now_unix()),
+        ));
+        tokio::pin!(deadline);
+        let outcome = loop {
+            tokio::select! {
+                _ = &mut stop_rx => break LinkHostOutcome::Cancelled,
+                _ = &mut deadline => break LinkHostOutcome::Expired,
+                message = relay_rx.recv() => {
+                    let Some(message) = message else { break LinkHostOutcome::Expired };
+                    // One answer per code: a wrong guess spends the code.
+                    match exchange.receive(&message.payload) {
+                        None => continue,
+                        Some(Err(_)) => break LinkHostOutcome::Failed,
+                        Some(Ok(offer)) => {
+                            let base = task_state.ntfy_base.lock().await.clone();
+                            match ntfy::publish(&base, &topic, &offer.encode(), "link").await {
+                                Ok(_) => break LinkHostOutcome::Answered,
+                                Err(error) => {
+                                    eprintln!("link code offer failed to publish: {error}");
+                                    break LinkHostOutcome::Failed;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        let _ = sub_stop_tx.send(());
+        {
+            let mut host = task_state.link_host.lock().await;
+            if host
+                .as_ref()
+                .is_some_and(|host| host.invite_id == invite_id)
+            {
+                *host = None;
+            }
+        }
+        match outcome {
+            LinkHostOutcome::Answered => {
+                let _ = app.emit("link-code-used", invite_id);
+            }
+            LinkHostOutcome::Expired => {
+                let _ = remove_pairing_invitations(&task_state, vec![invite_id.clone()]).await;
+                let _ = app.emit("link-code-expired", invite_id);
+            }
+            LinkHostOutcome::Failed => {
+                let _ = remove_pairing_invitations(&task_state, vec![invite_id.clone()]).await;
+                let _ = app.emit("link-code-failed", invite_id);
+            }
+            LinkHostOutcome::Cancelled => {}
+        }
+    });
+
+    Ok(PairingCodeDto {
+        code: code.display(),
+        invite_id: invite.id,
+        network_id: invite.network_id,
+        expires_at,
+    })
+}
+
+/// How long the joining device waits for the host's half of the exchange.
+const LINK_FIND_HOST_SECS: u64 = 20;
+/// How long it waits in total for the encrypted invitation.
+const LINK_RESOLVE_SECS: u64 = 45;
+
+/// Joining side: run the exchange for a typed code and return the
+/// invitation it carried.
+async fn resolve_link_code(
+    state: &Arc<AppState>,
+    code_text: &str,
+) -> Result<crate::pairing::PairingInvite, String> {
+    let code = crate::link::LinkCode::parse(code_text).map_err(|e| e.to_string())?;
+    let topic = code.topic();
+    let (mut exchange, hello) = crate::link::JoinerExchange::new(&code);
+    let base = state.ntfy_base.lock().await.clone();
+
+    let (relay_tx, mut relay_rx) = tokio::sync::mpsc::channel::<RelayMessage>(32);
+    let (sub_stop_tx, sub_stop_rx) = tokio::sync::oneshot::channel();
+    ntfy::spawn_subscriber(
+        ntfy::SubscribeConfig {
+            base: base.clone(),
+            topic: topic.clone(),
+            since: Some("all".to_string()),
+            status_tx: None,
+            reconnect_notify: None,
+        },
+        relay_tx,
+        sub_stop_rx,
+    );
+    if let Err(error) = ntfy::publish(&base, &topic, &hello.encode(), "link").await {
+        let _ = sub_stop_tx.send(());
+        return Err(format!("Couldn't reach the relay: {error}"));
+    }
+
+    let find_host = tokio::time::sleep(std::time::Duration::from_secs(LINK_FIND_HOST_SECS));
+    let give_up = tokio::time::sleep(std::time::Duration::from_secs(LINK_RESOLVE_SECS));
+    tokio::pin!(find_host);
+    tokio::pin!(give_up);
+    let result: Result<Vec<u8>, String> = loop {
+        tokio::select! {
+            _ = &mut find_host, if !exchange.found_host() => {
+                break Err("No device is showing that code. Check it, or get a new code on your other device.".to_string());
+            }
+            _ = &mut give_up => {
+                break Err("The other device didn't answer. Get a new code and try again.".to_string());
+            }
+            message = relay_rx.recv() => {
+                let Some(message) = message else {
+                    break Err("Lost the connection to the relay. Try again.".to_string());
+                };
+                if let Some(outcome) = exchange.receive(&message.payload) {
+                    break outcome.map_err(|e| e.to_string());
+                }
+            }
+        }
+    };
+    let _ = sub_stop_tx.send(());
+
+    let invitation = result?;
+    let uri = String::from_utf8(invitation)
+        .map_err(|_| "The other device sent an unreadable invitation.".to_string())?;
+    crate::pairing::parse_uri(&uri).map_err(|e| e.to_string())
 }
 
 // =========================================================================
 //  Commands callable from the frontend
 // =========================================================================
 
+/// Show a one-time link code for adding a device to the active group.
 #[tauri::command]
-pub async fn new_pairing_code(
+pub async fn create_link_code(
     state: State<'_, Arc<AppState>>,
     app: tauri::AppHandle,
     group_id: String,
@@ -168,87 +342,16 @@ pub async fn new_pairing_code(
     let group_id = group_id.trim().to_string();
     {
         let settings = state.settings.lock().await;
-        ensure_expected_active_group(&settings, &group_id, "creating the invitation")?;
+        ensure_expected_active_group(&settings, &group_id, "creating a link code")?;
     }
-    require_admin_roster(state.inner(), "create pairing codes").await?;
-    let code = issue_pairing_code(&state, &group_id, None, true).await?;
-    start_invitation_subscribers(&state, app).await;
-    Ok(code)
+    require_admin_roster(state.inner(), "add devices").await?;
+    start_link_code(state.inner(), app, &group_id).await
 }
 
+/// Stop showing the current link code and withdraw its invitation.
 #[tauri::command]
-pub async fn create_temporary_pairing_code(
-    state: State<'_, Arc<AppState>>,
-    app: tauri::AppHandle,
-    group_id: String,
-    expires_in_seconds: u64,
-) -> Result<PairingCodeDto, String> {
-    let group_id = group_id.trim().to_string();
-    {
-        let settings = state.settings.lock().await;
-        ensure_expected_active_group(&settings, &group_id, "creating the invitation")?;
-    }
-    require_admin_roster(state.inner(), "create invitations").await?;
-    if !(60..=30 * 24 * 60 * 60).contains(&expires_in_seconds) {
-        return Err("temporary invitation must last between 1 minute and 30 days".to_string());
-    }
-    let code = issue_pairing_code(&state, &group_id, Some(expires_in_seconds), false).await?;
-    start_invitation_subscribers(&state, app).await;
-    Ok(code)
-}
-
-#[tauri::command]
-pub async fn rotate_pairing_code(
-    state: State<'_, Arc<AppState>>,
-    app: tauri::AppHandle,
-) -> Result<PairingCodeDto, String> {
-    require_admin_roster(state.inner(), "rotate invitations").await?;
-    let (network_id, _) = current_network_identity(state.inner()).await?;
-    let revoked_ids = {
-        let invitations = state.invitations.lock().await;
-        invitations
-            .values()
-            .filter(|invite| invite.network_id == network_id && invite.expires_at.is_none())
-            .map(|invite| invite.id.clone())
-            .collect()
-    };
-    remove_pairing_invitations(state.inner(), revoked_ids).await?;
-    let code = issue_pairing_code(state.inner(), &network_id, None, false).await?;
-    start_invitation_subscribers(state.inner(), app).await;
-    Ok(code)
-}
-
-#[tauri::command]
-pub async fn revoke_permanent_pairing_code(
-    state: State<'_, Arc<AppState>>,
-    group_id: String,
-) -> Result<bool, String> {
-    let group_id = group_id.trim().to_string();
-    {
-        let settings = state.settings.lock().await;
-        ensure_expected_active_group(&settings, &group_id, "revoking the reusable invitation")?;
-    }
-    require_admin_roster(state.inner(), "revoke invitations").await?;
-    let invite_ids = {
-        let settings = state.settings.lock().await;
-        ensure_expected_active_group(&settings, &group_id, "revoking the reusable invitation")?;
-        let invitations = state.invitations.lock().await;
-        invitations
-            .values()
-            .filter(|invite| invite.network_id == group_id && invite.expires_at.is_none())
-            .map(|invite| invite.id.clone())
-            .collect()
-    };
-    Ok(remove_pairing_invitations(state.inner(), invite_ids).await? > 0)
-}
-
-#[tauri::command]
-pub async fn revoke_pairing_code(
-    state: State<'_, Arc<AppState>>,
-    invite_id: String,
-) -> Result<(), String> {
-    require_admin_roster(state.inner(), "revoke invitations").await?;
-    remove_pairing_invitations(state.inner(), vec![invite_id]).await?;
+pub async fn cancel_link_code(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    stop_link_host(state.inner(), true).await;
     Ok(())
 }
 
@@ -316,6 +419,8 @@ pub async fn reject_join_request(
     }
     mark_pairing_request_decided(state.inner(), &pending)?;
     state.pending_joins.lock().await.remove(&request_id);
+    // Link-code invitations are single-use.
+    remove_pairing_invitations(state.inner(), vec![pending.request.invite_id.clone()]).await?;
     Ok(())
 }
 
@@ -405,15 +510,27 @@ pub async fn approve_join_request(
         .find(|group| group.id == pending.network_id)
         .map(|group| group.name.clone())
         .ok_or_else(|| "join request group metadata is missing".to_string())?;
+    let keys = group_keys::grant_for_device(
+        state.inner(),
+        &pending.network_id,
+        &pending.request.identity.signing_pub,
+        next.topic(),
+    )?;
     let payload = PairingRosterPayload {
         network_id: pending.network_id.clone(),
         network_name,
         roster_chain,
+        keys,
     };
     let plaintext = postcard::to_allocvec(&payload).map_err(|e| e.to_string())?;
     let info = pairing_bootstrap_info(&pending.request.invite_id, "grant");
-    let sealed = crypto::seal_bootstrap(&pending.request.identity.x25519_pub, &info, &plaintext)
-        .map_err(|e| e.to_string())?;
+    let sealed = crypto::seal_bootstrap(
+        &pending.request.identity.x25519_pub,
+        &info,
+        &crate::pq::pairing_psk(&invite.secret),
+        &plaintext,
+    )
+    .map_err(|e| e.to_string())?;
     let grant = PairingRosterGrant {
         invite_id: pending.request.invite_id.clone(),
         recipient_id: pending.request.identity.signing_pub.clone(),
@@ -429,6 +546,8 @@ pub async fn approve_join_request(
     .await?;
     mark_pairing_request_decided(state.inner(), &pending)?;
     state.pending_joins.lock().await.remove(&request_id);
+    // Link-code invitations are single-use.
+    remove_pairing_invitations(state.inner(), vec![pending.request.invite_id.clone()]).await?;
     let _ = app.emit("roster-updated", ());
     let _ = app.emit("join-request-resolved", request_id);
     let _ = next;
@@ -454,7 +573,8 @@ async fn join_active_sync_group(
     );
     let plaintext = postcard::to_allocvec(&join_req).map_err(|e| e.to_string())?;
     let info = pairing_bootstrap_info(&invite_id, "join");
-    let sealed = crypto::seal_bootstrap(&invite.admin_x25519, &info, &plaintext)
+    let bootstrap_psk = crate::pq::pairing_psk(&invite.secret);
+    let sealed = crypto::seal_bootstrap(&invite.admin_x25519, &info, &bootstrap_psk, &plaintext)
         .map_err(|e| e.to_string())?;
     let envelope = PairingJoinEnvelope {
         invite_id: invite_id.clone(),
@@ -465,6 +585,7 @@ async fn join_active_sync_group(
         rendezvous_topic: invite.rendezvous_topic.clone(),
         admin_pub: invite.admin_pub,
         requested_at,
+        bootstrap_psk,
     });
     start_auxiliary_subscriber(
         state,
@@ -514,15 +635,15 @@ async fn join_active_sync_group(
     Ok(())
 }
 
-/// Join an existing room from a pairing URI. Used by the first group onboarding flow.
+/// Join an existing group with a link code. Used by the first group onboarding flow.
 #[tauri::command]
 pub async fn join_room(
     state: State<'_, Arc<AppState>>,
     app: tauri::AppHandle,
-    uri: String,
+    code: String,
     label: String,
 ) -> Result<(), String> {
-    let invite = crate::pairing::parse_uri(&uri).map_err(|e| e.to_string())?;
+    let invite = resolve_link_code(state.inner(), &code).await?;
     let previous_id = state.settings.lock().await.active_sync_group_id.clone();
     let group_id = ensure_active_sync_group(state.inner(), "My devices").await?;
     if let Err(error) = join_active_sync_group(state.inner(), app.clone(), invite, label).await {
@@ -539,11 +660,11 @@ pub async fn join_sync_group(
     state: State<'_, Arc<AppState>>,
     app: tauri::AppHandle,
     name: String,
-    uri: String,
+    code: String,
     label: String,
 ) -> Result<(), String> {
     let name = sanitize_sync_group_name(&name)?;
-    let invite = crate::pairing::parse_uri(&uri).map_err(|e| e.to_string())?;
+    let invite = resolve_link_code(state.inner(), &code).await?;
     let id = network::new_id();
     let (previous_id, previous_default_id) = {
         let mut settings = state.settings.lock().await;

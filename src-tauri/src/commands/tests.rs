@@ -10,6 +10,21 @@ fn identity(device: &DeviceKeypairs, label: &str) -> DeviceIdentity {
     }
 }
 
+/// Give `admin` a group master and return the secret for `topic`.
+fn provision_admin_keys(admin: &AppState, group_id: &str, topic: &str) -> [u8; 32] {
+    group_keys::create_group_master(admin, group_id).unwrap();
+    group_keys::grant_for_device(admin, group_id, &admin.device.signing_pub, topic)
+        .unwrap()
+        .topic_secret
+}
+
+/// Give `member` the keys its pairing grant would have carried.
+fn provision_member_keys(admin: &AppState, member: &AppState, group_id: &str, topic: &str) {
+    let grant =
+        group_keys::grant_for_device(admin, group_id, &member.device.signing_pub, topic).unwrap();
+    group_keys::store_grant(member, group_id, topic, &grant).unwrap();
+}
+
 #[tokio::test]
 async fn require_admin_roster_returns_an_owned_verified_roster() {
     let admin = DeviceKeypairs::generate();
@@ -71,9 +86,11 @@ fn v2_pairing_request_and_grant_are_confidential_and_verifiable() {
     );
     let request_bytes = postcard::to_allocvec(&request).unwrap();
     let request_info = pairing_bootstrap_info(&invite_id, "join");
+    let psk = crate::pq::pairing_psk(&secret);
     let sealed_request =
-        crypto::seal_bootstrap(&admin.x25519_pub, &request_info, &request_bytes).unwrap();
-    let opened_request = crypto::open_bootstrap(&admin, &request_info, &sealed_request).unwrap();
+        crypto::seal_bootstrap(&admin.x25519_pub, &request_info, &psk, &request_bytes).unwrap();
+    let opened_request =
+        crypto::open_bootstrap(&admin, &request_info, &psk, &sealed_request).unwrap();
     let decoded_request: crate::pairing::NetworkJoinRequest =
         postcard::from_bytes(&opened_request).unwrap();
     crate::pairing::verify_network_join_request(&decoded_request, &secret).unwrap();
@@ -92,13 +109,22 @@ fn v2_pairing_request_and_grant_are_confidential_and_verifiable() {
         network_id: network::new_id(),
         network_name: "Personal".to_string(),
         roster_chain: vec![genesis, added],
+        keys: GroupKeyGrant {
+            pairwise: [3u8; 32],
+            topic_secret: [4u8; 32],
+        },
     };
     let grant_bytes = postcard::to_allocvec(&payload).unwrap();
     let grant_info = pairing_bootstrap_info(&invite_id, "grant");
     let sealed_grant =
-        crypto::seal_bootstrap(&joining.x25519_pub, &grant_info, &grant_bytes).unwrap();
-    let opened_grant = crypto::open_bootstrap(&joining, &grant_info, &sealed_grant).unwrap();
+        crypto::seal_bootstrap(&joining.x25519_pub, &grant_info, &psk, &grant_bytes).unwrap();
+    // The grant carries the group keys, so it must not open with the
+    // device key alone: that is all a later quantum attacker could recover.
+    assert!(crypto::open_bootstrap(&joining, &grant_info, &[0u8; 32], &sealed_grant).is_err());
+    assert!(!sealed_grant.ct.windows(32).any(|w| w == [4u8; 32]));
+    let opened_grant = crypto::open_bootstrap(&joining, &grant_info, &psk, &sealed_grant).unwrap();
     let decoded_grant: PairingRosterPayload = postcard::from_bytes(&opened_grant).unwrap();
+    assert_eq!(decoded_grant.keys.topic_secret, [4u8; 32]);
     let verified = verify_persisted_roster_entries(decoded_grant.roster_chain).unwrap();
     assert!(verified.is_active(&joining.signing_pub));
     assert_eq!(verified.entry.admin_id, admin.signing_pub);
@@ -348,6 +374,7 @@ fn group_removal_notice_is_private_and_victim_only() {
         4,
         StorePolicy::Private,
         100,
+        &[6u8; 32],
     )
     .unwrap();
 
@@ -358,17 +385,25 @@ fn group_removal_notice_is_private_and_victim_only() {
         victim.signing_pub
     );
     assert_eq!(sealed.manifest.store_policy, StorePolicy::Private);
-    let opened = crypto::open_clip(&sealed.manifest, &sealed.chunks, &victim, 4, |id, _| {
-        id == &admin.signing_pub
-    })
+    let opened = crypto::open_clip(
+        &sealed.manifest,
+        &sealed.chunks,
+        &victim,
+        &[6u8; 32],
+        4,
+        |id, _| id == &admin.signing_pub,
+    )
     .unwrap();
     assert_eq!(opened.plaintext, encode_group_removal_notice());
-    assert!(
-        crypto::open_clip(&sealed.manifest, &sealed.chunks, &bystander, 4, |id, _| {
-            id == &admin.signing_pub
-        })
-        .is_err()
-    );
+    assert!(crypto::open_clip(
+        &sealed.manifest,
+        &sealed.chunks,
+        &bystander,
+        &[6u8; 32],
+        4,
+        |id, _| id == &admin.signing_pub,
+    )
+    .is_err());
 }
 
 #[tokio::test]
@@ -595,10 +630,9 @@ async fn accepting_incoming_transfer_is_hidden_from_pending_offers_and_cannot_be
 
     assert_eq!(collect_pending_file_offers(&state).await.len(), 1);
 
-    let pending_for_dialog =
-        begin_accepting_pending_transfer(&state, "group-a", session_id)
-            .await
-            .unwrap();
+    let pending_for_dialog = begin_accepting_pending_transfer(&state, "group-a", session_id)
+        .await
+        .unwrap();
     assert_eq!(pending_for_dialog.file_name, "extension.zip");
 
     // While the native Save dialog is open, refocus/wake queries must not
@@ -958,6 +992,8 @@ async fn receiver_behind_by_multiple_epochs_catches_up_and_opens_deferred_clip()
     }
     let bob_verified = verify_persisted_roster_entries(vec![e0.clone(), e1.clone()]).unwrap();
     *bob_state.roster.lock().await = Some(bob_verified);
+    let topic_psk = provision_admin_keys(&admin_state, group_id, topic);
+    provision_member_keys(&admin_state, &bob_state, group_id, topic);
 
     // Admin sends a clip encrypted at epoch 3.
     let sealed = crypto::seal_compressed_clip(
@@ -968,6 +1004,7 @@ async fn receiver_behind_by_multiple_epochs_catches_up_and_opens_deferred_clip()
         admin_verified.epoch(),
         StorePolicy::History,
         500,
+        &topic_psk,
     )
     .unwrap();
 
@@ -1129,6 +1166,7 @@ async fn stale_epoch_sender_triggers_roster_chain_push_and_flags_stale_send() {
         1,
         StorePolicy::History,
         600,
+        &provision_admin_keys(&admin_state, group_id, topic),
     )
     .unwrap();
 
@@ -1217,5 +1255,380 @@ async fn roster_sync_request_rejects_forged_or_unauthorized_devices() {
         relay::validate_roster_sync_request(&state, topic, &old_req, now)
             .await
             .is_none()
+    );
+}
+
+// ---------------------------------------------------------------------------
+//  Post-quantum group keys
+// ---------------------------------------------------------------------------
+
+const KEY_TEST_GROUP: &str = "66666666666666666666666666666666";
+
+/// An offline device that has `roster` as its active group.
+async fn keyed_state(keys: DeviceKeypairs, roster: &VerifiedRoster, db_key: u8) -> Arc<AppState> {
+    let state = Arc::new(AppState::new(
+        keys,
+        HistoryStore::open(Path::new(":memory:"), &[db_key; 32]).unwrap(),
+    ));
+    *state.ntfy_base.lock().await = "http://offline.invalid".to_string();
+    {
+        let mut settings = state.settings.lock().await;
+        settings.sync_groups.push(SyncGroupConfig {
+            id: KEY_TEST_GROUP.to_string(),
+            name: "Personal".to_string(),
+        });
+        settings.active_sync_group_id = Some(KEY_TEST_GROUP.to_string());
+    }
+    *state.roster.lock().await = Some(roster.clone());
+    state
+}
+
+/// Admin, Bob and a third device on `old-topic`, plus the signed entry that
+/// removes the third device and moves the group to `new-topic`.
+struct RekeyFixture {
+    admin: Arc<AppState>,
+    bob: Arc<AppState>,
+    removed: Arc<AppState>,
+    before: VerifiedRoster,
+    revoke_entry: roster::RosterEntry,
+    after: VerifiedRoster,
+}
+
+async fn rekey_fixture() -> RekeyFixture {
+    let admin_keys = DeviceKeypairs::generate();
+    let bob_keys = DeviceKeypairs::generate();
+    let removed_keys = DeviceKeypairs::generate();
+    let e0 = roster::sign_and_chain(
+        &admin_keys,
+        roster::build_genesis(&admin_keys, "Admin", "old-topic"),
+        None,
+    )
+    .unwrap();
+    let e1 = roster::sign_and_chain(
+        &admin_keys,
+        roster::build_add_device(&e0, identity(&bob_keys, "Bob")),
+        Some(&e0),
+    )
+    .unwrap();
+    let e2 = roster::sign_and_chain(
+        &admin_keys,
+        roster::build_add_device(&e1, identity(&removed_keys, "Old phone")),
+        Some(&e1),
+    )
+    .unwrap();
+    let revoke_entry = roster::sign_and_chain(
+        &admin_keys,
+        roster::build_revoke_device(&e2, &removed_keys.signing_pub, "new-topic").unwrap(),
+        Some(&e2),
+    )
+    .unwrap();
+    let before = verify_persisted_roster_entries(vec![e0, e1, e2]).unwrap();
+    let after = before.verify_next(revoke_entry.clone()).unwrap();
+
+    let admin = keyed_state(admin_keys, &before, 31).await;
+    let bob = keyed_state(bob_keys, &before, 32).await;
+    let removed = keyed_state(removed_keys, &before, 33).await;
+    provision_admin_keys(&admin, KEY_TEST_GROUP, "old-topic");
+    provision_member_keys(&admin, &bob, KEY_TEST_GROUP, "old-topic");
+    provision_member_keys(&admin, &removed, KEY_TEST_GROUP, "old-topic");
+    RekeyFixture {
+        admin,
+        bob,
+        removed,
+        before,
+        revoke_entry,
+        after,
+    }
+}
+
+#[tokio::test]
+async fn members_share_the_admins_topic_secret_but_not_each_others_pairwise_keys() {
+    let f = rekey_fixture().await;
+    let secret = |state: &AppState| {
+        group_keys::topic_secret(state, KEY_TEST_GROUP, &f.before, "old-topic").unwrap()
+    };
+    assert_eq!(secret(&f.admin), secret(&f.bob));
+    assert_eq!(secret(&f.admin), secret(&f.removed));
+
+    let pairwise = |state: &AppState| {
+        state
+            .store
+            .group_secret(KEY_TEST_GROUP, crate::store::GroupSecretKind::Pairwise, "")
+            .unwrap()
+            .unwrap()
+    };
+    assert_ne!(pairwise(&f.bob), pairwise(&f.removed));
+    // Members never hold the master.
+    assert!(f
+        .bob
+        .store
+        .group_secret(KEY_TEST_GROUP, crate::store::GroupSecretKind::Master, "")
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn removing_a_device_delivers_the_new_topic_key_only_to_the_rest() {
+    let f = rekey_fixture().await;
+    let runtime = TestRelayRuntime::default();
+    let messages =
+        group_keys::build_topic_key_messages(&f.admin, KEY_TEST_GROUP, &f.after, "new-topic", None)
+            .unwrap();
+    assert_eq!(messages.len(), 1);
+    let recipients: Vec<_> = messages[0]
+        .wraps
+        .iter()
+        .map(|wrap| wrap.recipient_id.clone())
+        .collect();
+    assert_eq!(recipients, vec![f.bob.device.signing_pub.clone()]);
+
+    // The delivery goes out on the old topic, where both members listen.
+    for (id, state) in [("k-bob", &f.bob), ("k-removed", &f.removed)] {
+        relay::process_relay_message_with(
+            state,
+            &runtime,
+            "old-topic",
+            wire_relay_msg(id, &WireMessage::TopicKey(messages[0].clone())),
+        )
+        .await;
+    }
+    let admin_secret =
+        group_keys::topic_secret(&f.admin, KEY_TEST_GROUP, &f.after, "new-topic").unwrap();
+    assert_eq!(
+        group_keys::topic_secret(&f.bob, KEY_TEST_GROUP, &f.after, "new-topic"),
+        Ok(admin_secret)
+    );
+    // The removed device still has everything it had before, and it isn't
+    // enough: no wrap was made for it, and Bob's doesn't open with its key.
+    assert_eq!(
+        group_keys::topic_secret(&f.removed, KEY_TEST_GROUP, &f.before, "new-topic"),
+        Err(group_keys::TopicKeyError::NotDelivered)
+    );
+    let mut relabelled = messages[0].clone();
+    relabelled.wraps[0].recipient_id = f.removed.device.signing_pub.clone();
+    assert!(!group_keys::handle_topic_key(&f.removed, relabelled).await);
+    assert_eq!(
+        group_keys::topic_secret(&f.removed, KEY_TEST_GROUP, &f.before, "new-topic"),
+        Err(group_keys::TopicKeyError::NotDelivered)
+    );
+    assert_ne!(
+        admin_secret,
+        group_keys::topic_secret(&f.admin, KEY_TEST_GROUP, &f.before, "old-topic").unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_member_reads_clips_on_the_new_topic_after_the_rekey() {
+    let f = rekey_fixture().await;
+    let runtime = TestRelayRuntime::default();
+    let key_message =
+        group_keys::build_topic_key_messages(&f.admin, KEY_TEST_GROUP, &f.after, "new-topic", None)
+            .unwrap()
+            .remove(0);
+    relay::process_relay_message_with(
+        &f.bob,
+        &runtime,
+        "old-topic",
+        wire_relay_msg("k1", &WireMessage::TopicKey(key_message)),
+    )
+    .await;
+    relay::process_relay_message_with(
+        &f.bob,
+        &runtime,
+        "old-topic",
+        wire_relay_msg("r1", &WireMessage::Roster(f.revoke_entry.clone())),
+    )
+    .await;
+    assert_eq!(
+        f.bob.roster.lock().await.as_ref().unwrap().topic(),
+        "new-topic"
+    );
+
+    *f.admin.roster.lock().await = Some(f.after.clone());
+    let psk = group_keys::clip_psk(&f.admin, "new-topic").await.unwrap();
+    let sealed = crypto::seal_compressed_clip(
+        &f.admin.device,
+        &f.after.recipients(),
+        "after the rekey",
+        "new-topic",
+        f.after.epoch(),
+        StorePolicy::History,
+        700,
+        &psk,
+    )
+    .unwrap();
+    relay::process_relay_message_with(
+        &f.bob,
+        &runtime,
+        "new-topic",
+        wire_relay_msg("m1", &WireMessage::Manifest(sealed.manifest.clone())),
+    )
+    .await;
+    for (idx, chunk) in sealed.chunks.iter().cloned().enumerate() {
+        relay::process_relay_message_with(
+            &f.bob,
+            &runtime,
+            "new-topic",
+            wire_relay_msg(&format!("c{idx}"), &WireMessage::Chunk(chunk)),
+        )
+        .await;
+    }
+    let stored = f.bob.store.recent_for_group(KEY_TEST_GROUP, 10).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].text, "after the rekey");
+}
+
+#[tokio::test]
+async fn a_member_that_missed_the_rekey_fails_closed_and_asks_for_the_key() {
+    let f = rekey_fixture().await;
+    // Bob learns the new roster but never saw the key delivery.
+    *f.bob.roster.lock().await = Some(f.after.clone());
+
+    let error = group_keys::clip_psk(&f.bob, "new-topic").await.unwrap_err();
+    assert!(
+        error.contains("Waiting for this group's admin device"),
+        "{error}"
+    );
+    assert!(f
+        .bob
+        .last_topic_key_request
+        .lock()
+        .await
+        .contains_key("new-topic"));
+
+    // A clip that arrives meanwhile is dropped, not opened with a stale key.
+    *f.admin.roster.lock().await = Some(f.after.clone());
+    let psk = group_keys::clip_psk(&f.admin, "new-topic").await.unwrap();
+    let sealed = crypto::seal_clip(
+        &f.admin.device,
+        &f.after.recipients(),
+        "too early",
+        "new-topic",
+        f.after.epoch(),
+        StorePolicy::History,
+        700,
+        &psk,
+    )
+    .unwrap();
+    let runtime = TestRelayRuntime::default();
+    relay::process_relay_message_with(
+        &f.bob,
+        &runtime,
+        "new-topic",
+        wire_relay_msg("m1", &WireMessage::Manifest(sealed.manifest.clone())),
+    )
+    .await;
+    for (idx, chunk) in sealed.chunks.iter().cloned().enumerate() {
+        relay::process_relay_message_with(
+            &f.bob,
+            &runtime,
+            "new-topic",
+            wire_relay_msg(&format!("c{idx}"), &WireMessage::Chunk(chunk)),
+        )
+        .await;
+    }
+    assert!(f
+        .bob
+        .store
+        .recent_for_group(KEY_TEST_GROUP, 10)
+        .unwrap()
+        .is_empty());
+
+    // The admin's answer to Bob's request is for Bob alone, and fixes it.
+    let request = group_keys::sign_topic_key_request(&f.bob.device, "new-topic".to_string(), 900);
+    let verified = group_keys::validate_topic_key_request(&f.admin, "new-topic", &request, 900)
+        .await
+        .expect("request from an active member");
+    let mut answer = group_keys::build_topic_key_messages(
+        &f.admin,
+        KEY_TEST_GROUP,
+        &verified,
+        "new-topic",
+        Some(&request.requester_id),
+    )
+    .unwrap();
+    assert_eq!(answer.len(), 1);
+    assert_eq!(answer[0].wraps.len(), 1);
+    assert!(group_keys::handle_topic_key(&f.bob, answer.remove(0)).await);
+    assert_eq!(group_keys::clip_psk(&f.bob, "new-topic").await, Ok(psk));
+}
+
+#[tokio::test]
+async fn topic_key_requests_are_answered_only_for_current_members() {
+    let f = rekey_fixture().await;
+    *f.admin.roster.lock().await = Some(f.after.clone());
+    let now = 10_000;
+    let ok = |request: &TopicKeyRequestMessage, topic: &'static str, admin: &Arc<AppState>| {
+        let request = request.clone();
+        let admin = admin.clone();
+        async move {
+            group_keys::validate_topic_key_request(&admin, topic, &request, now)
+                .await
+                .is_some()
+        }
+    };
+
+    let from_bob = group_keys::sign_topic_key_request(&f.bob.device, "new-topic".to_string(), now);
+    assert!(ok(&from_bob, "new-topic", &f.admin).await);
+
+    // The removed device, asking on either topic.
+    for room in ["new-topic", "old-topic"] {
+        let request = group_keys::sign_topic_key_request(&f.removed.device, room.to_string(), now);
+        assert!(!ok(&request, "new-topic", &f.admin).await);
+    }
+    // A stranger.
+    let stranger = DeviceKeypairs::generate();
+    let request = group_keys::sign_topic_key_request(&stranger, "new-topic".to_string(), now);
+    assert!(!ok(&request, "new-topic", &f.admin).await);
+    // Bob's request, arriving on the wrong topic or too late.
+    assert!(!ok(&from_bob, "old-topic", &f.admin).await);
+    let stale = group_keys::sign_topic_key_request(&f.bob.device, "new-topic".to_string(), 1);
+    assert!(!ok(&stale, "new-topic", &f.admin).await);
+    // Someone else's request with Bob's id on it.
+    let mut forged = group_keys::sign_topic_key_request(&stranger, "new-topic".to_string(), now);
+    forged.requester_id = f.bob.device.signing_pub.clone();
+    assert!(!ok(&forged, "new-topic", &f.admin).await);
+    // Only the admin answers.
+    *f.bob.roster.lock().await = Some(f.after.clone());
+    assert!(!ok(&from_bob, "new-topic", &f.bob).await);
+}
+
+#[tokio::test]
+async fn a_group_without_keys_cannot_send_and_says_why() {
+    let f = rekey_fixture().await;
+    for state in [&f.admin, &f.bob] {
+        state.store.delete_group_secrets(KEY_TEST_GROUP).unwrap();
+        let error = group_keys::clip_psk(state, "old-topic").await.unwrap_err();
+        assert!(error.contains("quantum-safe encryption"), "{error}");
+    }
+    // Nothing to ask for: this device has no pairwise key to receive under.
+    assert!(f.bob.last_topic_key_request.lock().await.is_empty());
+}
+
+#[test]
+fn a_full_batch_of_topic_keys_fits_in_one_relay_body() {
+    let master = crate::pq::new_master();
+    let admin = DeviceKeypairs::generate().signing_pub;
+    let topic = roster::new_topic();
+    let secret = crate::pq::topic_secret(&master, &topic);
+    let wraps = (0..16)
+        .map(|_| {
+            let device = DeviceKeypairs::generate().signing_pub;
+            crate::pq::seal_rekey(
+                &crate::pq::pairwise_key(&master, &device),
+                &admin,
+                &device,
+                &topic,
+                &secret,
+            )
+        })
+        .collect();
+    let wire = WireMessage::TopicKey(TopicKeyMessage { topic, wraps });
+    let encoded = postcard::to_allocvec(&wire).unwrap();
+    assert!(
+        base64::engine::general_purpose::STANDARD
+            .encode(encoded)
+            .len()
+            <= ntfy::MAX_BODY_BYTES
     );
 }

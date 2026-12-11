@@ -34,7 +34,8 @@ on all your paired devices, instantly, using the free public
    request and requires explicit admin approval.
 2. **Send** — press `Ctrl/Cmd+Shift+V`, paste into the popup, hit Enter. The
    clip is encrypted (one fresh content key per clip, wrapped per recipient
-   via HPKE) and published to the relay.
+   via HPKE with a post-quantum group secret mixed in) and published to the
+   relay.
 3. **Receive** — other devices get it within ~1s, verify the sender's Ed25519
    signature, decrypt, and show a toast + **click-to-copy** (never auto-copy).
 4. **Send files** — drag in a file or choose one from the Files tab. Fwoosh sends
@@ -61,6 +62,7 @@ validation, and a cross-device installed-app smoke test.
 | Encrypted history (`store.rs`) | 11 tests |
 | OS keychain (`keychain.rs`) | OS keychain by default; file fallback only by explicit dev opt-in |
 | ntfy transport (`ntfy.rs`) | ✅ 12 tests |
+| Post-quantum layer (`pq.rs`, `commands/group_keys.rs`) | ML-KEM-768 in the link-code exchange; group secrets feed HPKE PSK mode |
 | Pairing (`pairing.rs`) | ✅ 6 tests plus scannable QR generation |
 | Sync Groups | Named groups, isolated roster files/history, legacy-room migration, active-group switching |
 | P2P file transfer (`commands/transfer/`) | WebRTC data channels; streamed encrypted chunks; configurable timeout |
@@ -73,6 +75,14 @@ validation, and a cross-device installed-app smoke test.
 - ✅ **Content is E2E encrypted.** The relay sees ciphertext for clips,
   encrypted large-clip attachments, and file signaling; file bytes stream over
   WebRTC and are encrypted in chunks.
+- ✅ **Recorded traffic stays confidential against a future quantum
+  computer.** Each device does one ML-KEM-768 (FIPS 203) exchange when it is
+  linked, alongside SPAKE2. Every key wrap after that uses HPKE PSK mode
+  (RFC 9180), so opening a clip, a pairing message, or a file-transfer offer
+  takes both the X25519 key and a symmetric group secret that descends from
+  that exchange. Removing a device issues a new secret, delivered to each
+  remaining device under a key the removed device never held. Content
+  encryption was already symmetric (XChaCha20-Poly1305, 256-bit keys).
 - ✅ **Sender authenticity** (Ed25519 signatures over canonical bytes).
 - ✅ **Replay/roster-tamper resistance** (signed epochs, strict current-epoch
   checks, and a local seen-message cache).
@@ -83,6 +93,17 @@ validation, and a cross-device installed-app smoke test.
   messages briefly for offline catch-up and large encrypted clip attachments
   for its attachment lifetime; Private sends request no relay caching and never
   use attachments.
+- **Known limit: signatures are not post-quantum.** Rosters and clips are
+  signed with Ed25519. That can't be attacked retroactively, but someone
+  with a quantum computer *at the time* could forge them. A forged clip
+  still won't open without the group secret, and a forged roster can't give
+  a new device that secret, so the damage is disruption (for example a fake
+  removal), not reading clips. ML-DSA signatures are over 3 KB each and don't
+  fit the relay's message size.
+- **Known limit: the relay connection is classical TLS.** It only carries
+  ciphertext and the metadata described above. File bytes are encrypted with
+  a per-transfer key from the quantum-safe offer before they enter WebRTC,
+  whose own DTLS layer is classical.
 - **Known limit: no forward secrecy.** Fwoosh uses stable device keys
   because lossy networks, offline catch-up, and portable devices make ratcheting
   hard to do reliably.

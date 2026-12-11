@@ -4,7 +4,11 @@
 //! - Per device: X25519 encryption keypair + Ed25519 signing keypair.
 //! - Per clip: one fresh random content key; payload encrypted ONCE with
 //!   XChaCha20-Poly1305 (chunked); content key wrapped once per recipient via
-//!   HPKE (RFC 9180, base mode, X25519+HKDF-SHA256+ChaCha20-Poly1305).
+//!   HPKE (RFC 9180, PSK mode, X25519+HKDF-SHA256+ChaCha20-Poly1305).
+//! - The HPKE PSK is the group's current topic secret, which descends from
+//!   an ML-KEM-768 exchange (see `pq.rs`). Unwrapping a content key takes
+//!   both the recipient's X25519 key and that secret, so recorded traffic
+//!   stays confidential if X25519 is later broken by a quantum computer.
 //! - The full manifest (incl. a chunk Merkle root) is signed with Ed25519 over
 //!   canonical postcard bytes with a domain separator — the single source of
 //!   sender authenticity + envelope integrity.
@@ -12,7 +16,9 @@
 //!   constructed ONLY inside `seal_clip()`. Callers never supply nonces.
 //!
 //! See the plan / security caveats for the full threat model. Notable accepted
-//! tradeoff: no forward secrecy (ratcheting deferred).
+//! tradeoffs: no forward secrecy (ratcheting deferred), and signatures are
+//! classical (Ed25519). The PSK also authenticates each wrap, so forging a
+//! clip that opens takes the topic secret as well as a signing key.
 
 use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
@@ -21,9 +27,9 @@ use chacha20poly1305::{
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use hpke::{
     single_shot_open, single_shot_seal, Deserializable, HpkeError, Kem, OpModeR, OpModeS,
-    Serializable,
+    PskBundle, Serializable,
 };
-// Ciphersuite: HPKE base mode, X25519+HKDF-SHA256+ChaCha20-Poly1305.
+// Ciphersuite: HPKE PSK mode, X25519+HKDF-SHA256+ChaCha20-Poly1305.
 use hpke::{aead::ChaCha20Poly1305 as HpkeAead, kdf::HkdfSha256, kem::X25519HkdfSha256 as KemImpl};
 // rand 0.9: use rand::rng() (ThreadRng) which implements rand_core 0.9's
 // CryptoRng + RngCore (matching hpke 0.13's bound). Note: ed25519-dalek 2.x /
@@ -56,7 +62,12 @@ const CLIP_NONCE_LEN: usize = 24; // XChaCha20-Poly1305 nonce length (XNonce)
 
 /// Domain separator bound into every signature to prevent cross-protocol /
 /// cross-version signature reuse.
-const SIG_DOMAIN: &[u8] = b"Fwoosh envelope v1";
+const SIG_DOMAIN: &[u8] = b"Fwoosh envelope v2";
+
+/// HPKE `psk_id`s. They name which kind of pre-shared key a wrap expects, so
+/// a pairing PSK can never stand in for a clip PSK or the reverse.
+const CLIP_PSK_ID: &[u8] = b"Fwoosh clip psk v1";
+const BOOTSTRAP_PSK_ID: &[u8] = b"Fwoosh pairing psk v1";
 
 /// X25519 public key bytes (32). Wrapped for serde + newtype semantics.
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -209,7 +220,8 @@ pub struct Chunk {
 /// Small HPKE envelope used before roster membership exists (pairing and
 /// direct-contact bootstrap). Authenticity is supplied by the invitation
 /// proof or a signature inside the plaintext; HPKE provides confidentiality
-/// to the named device key.
+/// to the named device key, and its PSK keeps that confidentiality if X25519
+/// is later broken.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct BootstrapCiphertext {
     pub encapped: [u8; 32],
@@ -271,14 +283,16 @@ impl From<HpkeError> for CryptoError {
 }
 
 /// Encrypt a bootstrap payload to a device without requiring roster context.
+/// `psk` is a 32-byte secret both ends already share (see `pq::pairing_psk`).
 pub fn seal_bootstrap(
     recipient: &X25519PubKey,
     info: &[u8],
+    psk: &[u8; 32],
     plaintext: &[u8],
 ) -> Result<BootstrapCiphertext, CryptoError> {
     let pk_r = HpkePub::from_bytes(&recipient.0)
         .map_err(|_| CryptoError::BadInput("bad bootstrap recipient key"))?;
-    let mode = OpModeS::<KemImpl>::Base;
+    let mode = OpModeS::<KemImpl>::Psk(PskBundle::new(psk, BOOTSTRAP_PSK_ID)?);
     let (encapped, ct) = single_shot_seal::<HpkeAead, HkdfSha256, KemImpl, _>(
         &mode,
         &pk_r,
@@ -305,11 +319,12 @@ pub fn seal_bootstrap(
 pub fn open_bootstrap(
     me: &DeviceKeypairs,
     info: &[u8],
+    psk: &[u8; 32],
     sealed: &BootstrapCiphertext,
 ) -> Result<Vec<u8>, CryptoError> {
     let encapped = <KemImpl as Kem>::EncappedKey::from_bytes(&sealed.encapped)
         .map_err(|_| CryptoError::BadInput("bad bootstrap encapped key"))?;
-    let mode = OpModeR::<KemImpl>::Base;
+    let mode = OpModeR::<KemImpl>::Psk(PskBundle::new(psk, BOOTSTRAP_PSK_ID)?);
     single_shot_open::<HpkeAead, HkdfSha256, KemImpl>(
         &mode,
         &me.x25519_secret,
@@ -447,7 +462,7 @@ fn hpke_info(
     epoch: u64,
     msg_id: &[u8; 16],
 ) -> Vec<u8> {
-    let mut info = b"Fwoosh wrap v1\0".to_vec();
+    let mut info = b"Fwoosh wrap v2\0".to_vec();
     info.extend_from_slice(&sender.0);
     info.extend_from_slice(&recipient.0);
     info.extend_from_slice(room.as_bytes());
@@ -456,10 +471,12 @@ fn hpke_info(
     info
 }
 
-/// Wrap `content_key` for `recipient_x25519` (HPKE base mode). Returns a
-/// RecipientWrap. Authenticity comes from the Ed25519 signature, NOT HPKE auth
-/// mode, so we keep the HPKE dependency surface minimal.
+/// Wrap `content_key` for `recipient_x25519` (HPKE PSK mode). Returns a
+/// RecipientWrap. Sender authenticity comes from the Ed25519 signature, NOT
+/// HPKE auth mode; the PSK additionally proves the sender holds the group's
+/// topic secret.
 struct WrapContext<'a> {
+    psk: &'a [u8; 32],
     sender_id: &'a Ed25519PubKey,
     room: &'a str,
     epoch: u64,
@@ -473,7 +490,7 @@ fn wrap_content_key(
     context: &WrapContext<'_>,
     rng: &mut impl rand_core::CryptoRng,
 ) -> Result<RecipientWrap, CryptoError> {
-    let mode = OpModeS::<KemImpl>::Base;
+    let mode = OpModeS::<KemImpl>::Psk(PskBundle::new(context.psk, CLIP_PSK_ID)?);
     let pk_r = HpkePub::from_bytes(&recipient_x25519.0)
         .map_err(|_| CryptoError::BadInput("bad recipient x25519 pubkey"))?;
     let info = hpke_info(
@@ -509,12 +526,13 @@ fn wrap_content_key(
 fn unwrap_content_key(
     wrap: &RecipientWrap,
     my_x25519_secret: &HpkePriv,
+    psk: &[u8; 32],
     sender_id: &Ed25519PubKey,
     room: &str,
     epoch: u64,
     msg_id: &[u8; 16],
 ) -> Result<[u8; 32], CryptoError> {
-    let mode = OpModeR::<KemImpl>::Base;
+    let mode = OpModeR::<KemImpl>::Psk(PskBundle::new(psk, CLIP_PSK_ID)?);
     let encapped = <KemImpl as Kem>::EncappedKey::from_bytes(&wrap.encapped)
         .map_err(|_| CryptoError::BadInput("bad encapped key"))?;
     let info = hpke_info(sender_id, &wrap.recipient_id, room, epoch, msg_id);
@@ -558,8 +576,10 @@ pub struct SealedClip {
 /// - `recipients`: who can decrypt (caller excludes revoked devices).
 /// - `room`/`epoch`: the current ntfy topic and roster epoch.
 /// - `store_policy`: Private = sync once, History = persist locally.
+/// - `psk`: the topic secret for `room` (see `pq.rs`).
 ///
 /// This is the ONLY encryption entry point; it owns nonce construction.
+#[allow(clippy::too_many_arguments)]
 pub fn seal_clip(
     sender: &DeviceKeypairs,
     recipients: &[Recipient],
@@ -568,6 +588,7 @@ pub fn seal_clip(
     epoch: u64,
     store_policy: StorePolicy,
     now_unix: u64,
+    psk: &[u8; 32],
 ) -> Result<SealedClip, CryptoError> {
     seal_payload(
         SealContext {
@@ -577,6 +598,7 @@ pub fn seal_clip(
             epoch,
             store_policy,
             now_unix,
+            psk,
         },
         plaintext.as_bytes(),
         PayloadType::Text,
@@ -585,6 +607,7 @@ pub fn seal_clip(
 
 /// Compress text when that reduces the encrypted payload, then seal it using
 /// the same authenticated envelope as ordinary clips.
+#[allow(clippy::too_many_arguments)]
 pub fn seal_compressed_clip(
     sender: &DeviceKeypairs,
     recipients: &[Recipient],
@@ -593,6 +616,7 @@ pub fn seal_compressed_clip(
     epoch: u64,
     store_policy: StorePolicy,
     now_unix: u64,
+    psk: &[u8; 32],
 ) -> Result<SealedClip, CryptoError> {
     let raw = plaintext.as_bytes();
     if raw.len() > MAX_TEXT_BYTES {
@@ -626,6 +650,7 @@ pub fn seal_compressed_clip(
             epoch,
             store_policy,
             now_unix,
+            psk,
         },
         payload,
         payload_type,
@@ -639,6 +664,7 @@ struct SealContext<'a> {
     epoch: u64,
     store_policy: StorePolicy,
     now_unix: u64,
+    psk: &'a [u8; 32],
 }
 
 fn seal_payload(
@@ -653,6 +679,7 @@ fn seal_payload(
         epoch,
         store_policy,
         now_unix,
+        psk,
     } = context;
 
     if recipients.is_empty() {
@@ -720,6 +747,7 @@ fn seal_payload(
     // 5. Wrap content key for each recipient via HPKE.
     let mut wraps = Vec::with_capacity(recipients.len());
     let wrap_context = WrapContext {
+        psk,
         sender_id: &sender.signing_pub,
         room,
         epoch,
@@ -784,6 +812,7 @@ pub struct OpenedClip {
 
 /// Verifies and decrypts a sealed clip for our device.
 ///
+/// `psk`: the topic secret for the manifest's room (see `pq.rs`).
 /// `current_epoch`: the receiver's latest known roster epoch. Messages with a
 /// different epoch are rejected: older epochs are stale, newer epochs are
 /// unknown until the roster update has been verified.
@@ -793,6 +822,7 @@ pub fn open_clip(
     manifest: &Manifest,
     chunks: &[Chunk],
     me: &DeviceKeypairs,
+    psk: &[u8; 32],
     current_epoch: u64,
     is_active_member: impl Fn(&Ed25519PubKey, u64) -> bool,
 ) -> Result<OpenedClip, CryptoError> {
@@ -828,6 +858,7 @@ pub fn open_clip(
     let content_key = unwrap_content_key(
         my_wrap,
         &me.x25519_secret,
+        psk,
         &manifest.sender_id,
         &manifest.room_id,
         manifest.roster_epoch,
@@ -920,6 +951,9 @@ pub fn open_clip(
 mod tests {
     use super::*;
 
+    /// Stand-in topic secret shared by every device in these tests.
+    const PSK: [u8; 32] = [0x5a; 32];
+
     fn now() -> u64 {
         1_750_000_000
     }
@@ -937,17 +971,79 @@ mod tests {
     #[test]
     fn bootstrap_hpke_roundtrips_and_is_bound_to_info() {
         let recipient = DeviceKeypairs::generate();
-        let sealed = seal_bootstrap(
-            &recipient.x25519_pub,
-            b"Fwoosh pairing v2\0invite-1",
-            b"pending join",
-        )
-        .unwrap();
+        let info = b"Fwoosh pairing v3\0invite-1";
+        let sealed = seal_bootstrap(&recipient.x25519_pub, info, &PSK, b"pending join").unwrap();
         assert_eq!(
-            open_bootstrap(&recipient, b"Fwoosh pairing v2\0invite-1", &sealed).unwrap(),
+            open_bootstrap(&recipient, info, &PSK, &sealed).unwrap(),
             b"pending join"
         );
-        assert!(open_bootstrap(&recipient, b"wrong context", &sealed).is_err());
+        assert!(open_bootstrap(&recipient, b"wrong context", &PSK, &sealed).is_err());
+    }
+
+    /// The post-quantum property for pairing: the recipient's X25519 key
+    /// alone doesn't open the envelope.
+    #[test]
+    fn bootstrap_needs_the_psk_as_well_as_the_private_key() {
+        let recipient = DeviceKeypairs::generate();
+        let sealed = seal_bootstrap(&recipient.x25519_pub, b"info", &PSK, b"grant").unwrap();
+        assert!(open_bootstrap(&recipient, b"info", &[0u8; 32], &sealed).is_err());
+    }
+
+    /// The post-quantum property for clips: holding the recipient's X25519
+    /// private key (what a quantum attacker recovers from the public key)
+    /// isn't enough without the topic secret.
+    #[test]
+    fn clip_needs_the_topic_secret_as_well_as_the_private_key() {
+        let alice = DeviceKeypairs::generate();
+        let bob = DeviceKeypairs::generate();
+        let sealed = seal_clip(
+            &alice,
+            &recipients_of(&[&bob]),
+            "secret for bob",
+            "room-pq",
+            1,
+            StorePolicy::History,
+            now(),
+            &PSK,
+        )
+        .expect("seal");
+        let old_topic_secret = [0x11; 32];
+        let err = open_clip(
+            &sealed.manifest,
+            &sealed.chunks,
+            &bob,
+            &old_topic_secret,
+            1,
+            always_alice(&alice),
+        )
+        .unwrap_err();
+        assert!(matches!(err, CryptoError::Hpke(_)), "got {err:?}");
+    }
+
+    /// A pairing envelope must not open as a clip key wrap, even if the two
+    /// secrets were ever the same bytes.
+    #[test]
+    fn clip_and_bootstrap_psks_are_domain_separated() {
+        let bob = DeviceKeypairs::generate();
+        let msg_id = [0u8; 16];
+        let info = hpke_info(&bob.signing_pub, &bob.signing_pub, "room", 0, &msg_id);
+        let sealed = seal_bootstrap(&bob.x25519_pub, &info, &PSK, &[7u8; 32]).unwrap();
+        let wrap = RecipientWrap {
+            recipient_id: bob.signing_pub.clone(),
+            recipient_x25519: bob.x25519_pub.clone(),
+            encapped: sealed.encapped,
+            wrapped_ct: sealed.ct,
+        };
+        assert!(unwrap_content_key(
+            &wrap,
+            &bob.x25519_secret,
+            &PSK,
+            &bob.signing_pub,
+            "room",
+            0,
+            &msg_id,
+        )
+        .is_err());
     }
 
     fn always_alice(alice: &DeviceKeypairs) -> impl Fn(&Ed25519PubKey, u64) -> bool + Copy {
@@ -967,12 +1063,14 @@ mod tests {
             1,
             StorePolicy::History,
             now(),
+            &PSK,
         )
         .expect("seal");
         let opened = open_clip(
             &sealed.manifest,
             &sealed.chunks,
             &bob,
+            &PSK,
             1,
             always_alice(&alice),
         )
@@ -994,11 +1092,13 @@ mod tests {
             3,
             StorePolicy::Private,
             now(),
+            &PSK,
         )
         .expect("seal");
         let pred = always_alice(&alice);
         for dev in &others {
-            let opened = open_clip(&sealed.manifest, &sealed.chunks, dev, 3, pred).expect("open");
+            let opened =
+                open_clip(&sealed.manifest, &sealed.chunks, dev, &PSK, 3, pred).expect("open");
             assert_eq!(opened.plaintext, "group message");
         }
     }
@@ -1016,6 +1116,7 @@ mod tests {
             1,
             StorePolicy::History,
             now(),
+            &PSK,
         )
         .expect("seal");
         assert!(sealed.chunks.len() > 1);
@@ -1023,6 +1124,7 @@ mod tests {
             &sealed.manifest,
             &sealed.chunks,
             &bob,
+            &PSK,
             1,
             always_alice(&alice),
         )
@@ -1044,6 +1146,7 @@ mod tests {
             1,
             StorePolicy::History,
             now(),
+            &PSK,
         )
         .expect("seal compressed text");
 
@@ -1056,6 +1159,7 @@ mod tests {
             &sealed.manifest,
             &sealed.chunks,
             &bob,
+            &PSK,
             1,
             always_alice(&alice),
         )
@@ -1078,6 +1182,7 @@ mod tests {
                 1,
                 StorePolicy::History,
                 now(),
+                &PSK,
             ),
             Err(CryptoError::BadInput(
                 "text exceeds the clipboard size limit"
@@ -1097,6 +1202,7 @@ mod tests {
             1,
             StorePolicy::History,
             now(),
+            &PSK,
         )
         .expect("seal");
         assert_eq!(sealed.chunks.len(), 1);
@@ -1104,6 +1210,7 @@ mod tests {
             &sealed.manifest,
             &sealed.chunks,
             &bob,
+            &PSK,
             1,
             always_alice(&alice),
         )
@@ -1132,6 +1239,7 @@ mod tests {
             2,
             StorePolicy::History,
             now(),
+            &PSK,
         )
         .expect("seal");
         // Same epoch, but alice is no longer in bob's current roster.
@@ -1139,6 +1247,7 @@ mod tests {
             &sealed.manifest,
             &sealed.chunks,
             &bob,
+            &PSK,
             2,            // current epoch matches (not stale)
             |_, _| false, // alice revoked from roster
         )
@@ -1158,12 +1267,14 @@ mod tests {
             1,
             StorePolicy::History,
             now(),
+            &PSK,
         )
         .expect("seal");
         let err = open_clip(
             &sealed.manifest,
             &sealed.chunks,
             &bob,
+            &PSK,
             5, // current epoch is newer
             always_alice(&alice),
         )
@@ -1183,12 +1294,14 @@ mod tests {
             7,
             StorePolicy::History,
             now(),
+            &PSK,
         )
         .expect("seal");
         let err = open_clip(
             &sealed.manifest,
             &sealed.chunks,
             &bob,
+            &PSK,
             3,
             always_alice(&alice),
         )
@@ -1212,6 +1325,7 @@ mod tests {
             1,
             StorePolicy::History,
             now(),
+            &PSK,
         )
         .expect("seal");
         // Swap two chunks' ciphertext — should break the Merkle root or decrypt.
@@ -1222,6 +1336,7 @@ mod tests {
             &sealed.manifest,
             &sealed.chunks,
             &bob,
+            &PSK,
             1,
             always_alice(&alice),
         )
@@ -1245,6 +1360,7 @@ mod tests {
             1,
             StorePolicy::History,
             now(),
+            &PSK,
         )
         .expect("seal");
         // Mallory re-signs the manifest but keeps alice's sender_id.
@@ -1254,6 +1370,7 @@ mod tests {
             &sealed.manifest,
             &sealed.chunks,
             &bob,
+            &PSK,
             1,
             always_alice(&alice),
         )
@@ -1274,12 +1391,14 @@ mod tests {
             1,
             StorePolicy::History,
             now(),
+            &PSK,
         )
         .expect("seal");
         let err = open_clip(
             &sealed.manifest,
             &sealed.chunks,
             &eve,
+            &PSK,
             1,
             always_alice(&alice),
         )
@@ -1300,6 +1419,7 @@ mod tests {
             1,
             StorePolicy::History,
             now(),
+            &PSK,
         )
         .expect("seal");
         sealed.chunks.pop(); // drop last chunk
@@ -1307,6 +1427,7 @@ mod tests {
             &sealed.manifest,
             &sealed.chunks,
             &bob,
+            &PSK,
             1,
             always_alice(&alice),
         )

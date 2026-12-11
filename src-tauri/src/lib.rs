@@ -1,9 +1,11 @@
 pub mod commands;
 pub mod crypto;
 pub mod keychain;
+pub mod link;
 pub mod network;
 pub mod ntfy;
 pub mod pairing;
+pub mod pq;
 pub mod roster;
 pub mod store;
 
@@ -126,7 +128,7 @@ pub fn run() {
             let legacy_roster_path = app_data.join("roster.bin");
             let groups_dir = app_data.join("groups");
             let settings_path = app_data.join("settings.json");
-            #[cfg(target_os = "windows")]
+            #[cfg(all(desktop, not(target_os = "macos")))]
             let is_first_launch = !settings_path.exists();
             if let Ok(mut gd) = state.groups_dir.try_lock() {
                 *gd = Some(groups_dir.clone());
@@ -205,21 +207,19 @@ pub fn run() {
 
                 // Windows hides newly installed tray icons in the overflow
                 // area by default. Make the first successful launch visible
-                // so Store users know Fwoosh opened; later launches retain the
-                // tray-first behavior.
+                // so Store users know Fwoosh opened. Later launches start
+                // minimized, so the taskbar button is there without the popup
+                // taking focus.
                 if let Some(win) = app.get_webview_window("main") {
                     #[cfg(target_os = "windows")]
                     let _ = win.set_shadow(false);
 
-                    #[cfg(target_os = "windows")]
                     if is_first_launch {
                         show_popup(app.handle());
                     } else {
-                        let _ = win.hide();
+                        let _ = win.minimize();
+                        let _ = win.show();
                     }
-
-                    #[cfg(not(target_os = "windows"))]
-                    let _ = win.hide();
                 }
             }
 
@@ -263,11 +263,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::sync_groups::create_room,
             commands::sync_groups::create_sync_group,
-            commands::pairing_commands::new_pairing_code,
-            commands::pairing_commands::create_temporary_pairing_code,
-            commands::pairing_commands::rotate_pairing_code,
-            commands::pairing_commands::revoke_pairing_code,
-            commands::pairing_commands::revoke_permanent_pairing_code,
+            commands::pairing_commands::create_link_code,
+            commands::pairing_commands::cancel_link_code,
             commands::pairing_commands::pending_join_requests,
             commands::pairing_commands::approve_join_request,
             commands::pairing_commands::reject_join_request,

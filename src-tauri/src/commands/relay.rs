@@ -16,6 +16,8 @@ const ROSTER_SYNC_REQUEST_MAX_AGE_SECS: u64 = 5 * 60;
 const ROSTER_SYNC_REQUEST_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(10);
 const ROSTER_SYNC_BROADCAST_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(5);
 const STALE_SEND_RESYNC_NOTICE_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long a member waits for relay catch-up before asking for a topic key.
+const TOPIC_KEY_CATCH_UP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub(crate) trait RelayRuntime: Send + Sync {
     fn emit_join_requested(&self, _request_id: String) {}
@@ -383,6 +385,15 @@ pub async fn start_subscriber(state: &Arc<AppState>, app: tauri::AppHandle, topi
 
     let shutdown_tx = spawn_relay_message_pump(state, app, topic.to_string(), true).await;
     *state.subscriber_shutdown.lock().await = Some(shutdown_tx);
+
+    // A member that reached this topic without its secret (it missed the
+    // admin's delivery) asks for it, after giving relay catch-up a moment
+    // to hand over a delivery that's already waiting there.
+    let key_state = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(TOPIC_KEY_CATCH_UP_GRACE).await;
+        group_keys::ensure_current_topic_key(&key_state).await;
+    });
 }
 
 /// Start a subscriber that coexists with the active room subscription. Used
@@ -1228,7 +1239,12 @@ pub(crate) async fn process_relay_message_with<R: RelayRuntime>(
                 _ => return,
             };
             let info = pairing_bootstrap_info(&invite.id, "join");
-            let plaintext = match crypto::open_bootstrap(&state.device, &info, &envelope.sealed) {
+            let plaintext = match crypto::open_bootstrap(
+                &state.device,
+                &info,
+                &crate::pq::pairing_psk(&invite.secret),
+                &envelope.sealed,
+            ) {
                 Ok(plaintext) => plaintext,
                 Err(e) => {
                     eprintln!("[pairing] encrypted join rejected: {e}");
@@ -1305,7 +1321,12 @@ pub(crate) async fn process_relay_message_with<R: RelayRuntime>(
                 _ => return,
             };
             let info = pairing_bootstrap_info(&grant.invite_id, "grant");
-            let plaintext = match crypto::open_bootstrap(&state.device, &info, &grant.sealed) {
+            let plaintext = match crypto::open_bootstrap(
+                &state.device,
+                &info,
+                &pending.bootstrap_psk,
+                &grant.sealed,
+            ) {
                 Ok(plaintext) => plaintext,
                 Err(e) => {
                     eprintln!("[pairing] roster grant rejected: {e}");
@@ -1337,13 +1358,20 @@ pub(crate) async fn process_relay_message_with<R: RelayRuntime>(
                 Ok(bytes) => bytes,
                 Err(_) => return,
             };
+            let Ok(group_id) = current_sync_group_id(state).await else {
+                return;
+            };
+            // Keys first: a roster without them could not send or receive.
+            if let Err(e) =
+                group_keys::store_grant(state, &group_id, verified.topic(), &payload.keys)
+            {
+                eprintln!("[pairing] {e}");
+                return;
+            }
             if let Some(path) = state.roster_path.lock().await.clone() {
                 if std::fs::write(path, bytes).is_err() {
                     return;
                 }
-            }
-            if current_sync_group_id(state).await.is_err() {
-                return;
             }
             let topic = verified.topic().to_string();
             *state.roster.lock().await = Some(verified);
@@ -1365,6 +1393,14 @@ pub(crate) async fn process_relay_message_with<R: RelayRuntime>(
         }
         WireMessage::RenameDevice(msg) => {
             handle_rename_device(state, runtime, msg).await;
+        }
+        WireMessage::TopicKey(message) => {
+            if group_keys::handle_topic_key(state, message).await {
+                runtime.emit_roster_updated();
+            }
+        }
+        WireMessage::TopicKeyRequest(request) => {
+            group_keys::handle_topic_key_request(state, source_topic, request).await;
         }
         WireMessage::RosterSyncRequest(req) => {
             if let Some((verified, from_epoch)) =
@@ -1562,9 +1598,22 @@ async fn try_open_clip_with<R: RelayRuntime>(
             return;
         }
     }
-    let opened = crypto::open_clip(&manifest, &chunks, &state.device, current_epoch, |id, _| {
-        active_devices.iter().any(|d| &d.signing_pub == id)
-    });
+    let psk = match group_keys::clip_psk(state, &current_topic).await {
+        Ok(psk) => psk,
+        Err(e) => {
+            eprintln!("clip open failed: {e}");
+            state.pending.lock().await.remove(&manifest.msg_id);
+            return;
+        }
+    };
+    let opened = crypto::open_clip(
+        &manifest,
+        &chunks,
+        &state.device,
+        &psk,
+        current_epoch,
+        |id, _| active_devices.iter().any(|d| &d.signing_pub == id),
+    );
 
     match opened {
         Ok(o) => {

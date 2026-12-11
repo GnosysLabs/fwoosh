@@ -520,6 +520,8 @@ async fn create_roster_for_active_group(
     label: String,
 ) -> Result<PairingCodeDto, String> {
     let label = sanitize_device_label(&label).unwrap_or_else(|_| detected_device_label());
+    let network_id = current_sync_group_id(state).await?;
+    group_keys::create_group_master(state, &network_id)?;
     let topic = roster::new_topic();
     let genesis = roster::build_genesis(&state.device, &label, &topic);
     let signed = roster::sign_and_chain(&state.device, genesis, None).map_err(|e| e.to_string())?;
@@ -529,10 +531,7 @@ async fn create_roster_for_active_group(
     start_subscriber(state, app.clone(), &topic).await;
     broadcast_roster(state, &signed, &topic).await;
     let _ = app.emit("sync-groups-updated", ());
-    let network_id = current_sync_group_id(state).await?;
-    let code = issue_pairing_code(state, &network_id, None, true).await?;
-    start_invitation_subscribers(state, app).await;
-    Ok(code)
+    start_link_code(state, app, &network_id).await
 }
 
 #[tauri::command]
@@ -624,7 +623,7 @@ pub async fn roster_devices(state: State<'_, Arc<AppState>>) -> Result<Vec<Devic
 }
 
 /// Create a new room: generate topic + genesis roster epoch (this device is
-/// admin). Returns the pairing URI for other devices.
+/// admin). Returns a one-time link code for adding the next device.
 #[tauri::command]
 pub async fn create_room(
     state: State<'_, Arc<AppState>>,
@@ -936,6 +935,10 @@ pub(super) async fn remove_sync_group_from_device(
         .delete_all_for_group(group_id)
         .map_err(|error| error.to_string())?;
     state
+        .store
+        .delete_group_secrets(group_id)
+        .map_err(|error| error.to_string())?;
+    state
         .invitations
         .lock()
         .await
@@ -1023,6 +1026,7 @@ pub async fn revoke_device(
     }
 
     let old_topic = verified.topic().to_string();
+    let old_psk = group_keys::clip_psk(state.inner(), &old_topic).await?;
     let victim_recipient = verified
         .entry
         .devices
@@ -1041,6 +1045,7 @@ pub async fn revoke_device(
         verified.epoch(),
         StorePolicy::Private,
         now_unix(),
+        &old_psk,
     )
     .map_err(|e| e.to_string())?;
     let base = state.ntfy_base.lock().await.clone();
@@ -1074,9 +1079,23 @@ pub async fn revoke_device(
         verified.epoch(),
         StorePolicy::Private,
         now_unix(),
+        &old_psk,
     )
     .map_err(|e| e.to_string())?;
 
+    // The new topic gets a new secret. It goes out first, wrapped for each
+    // remaining device under its own pairwise key: the removed device holds
+    // the old topic secret, so nothing protected only by that (like the
+    // roster move below) may carry the new one.
+    group_keys::publish_topic_keys(
+        state.inner(),
+        &group_id,
+        &next,
+        &new_topic,
+        &old_topic,
+        None,
+    )
+    .await?;
     publish_sealed_clip(&base, &old_topic, sealed, ntfy::PublishOptions::default()).await?;
 
     *state.roster.lock().await = Some(next.clone());
@@ -1085,6 +1104,20 @@ pub async fn revoke_device(
     persist_roster(&state, &signed).await;
     start_subscriber(&state, app.clone(), &new_topic).await;
     broadcast_roster(&state, &signed, &new_topic).await;
+    // Repeat the key delivery on the new topic for devices that were offline
+    // long enough to miss the old one and arrive by roster catch-up.
+    if let Err(error) = group_keys::publish_topic_keys(
+        state.inner(),
+        &group_id,
+        &next,
+        &new_topic,
+        &new_topic,
+        None,
+    )
+    .await
+    {
+        eprintln!("failed to repeat group key delivery on the new topic: {error}");
+    }
     let _ = app.emit("roster-updated", ());
     Ok(())
 }

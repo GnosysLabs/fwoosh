@@ -6,6 +6,13 @@ This project uses SemVer. Release tags should use the form `vX.Y.Z`.
 
 ## Unreleased
 
+- Make confidentiality hold against a future quantum computer. Link codes now
+  run ML-KEM-768 alongside SPAKE2, and every HPKE key wrap (clips, pairing
+  requests and grants, file-transfer offers) uses PSK mode with a symmetric
+  secret that descends from that exchange. Removing a device rotates the group
+  secret and delivers it to each remaining device separately. This changes the
+  wire protocol: groups created by earlier builds must be removed and created
+  again, and all devices need this build.
 - Add a visible app version sourced from the synchronized SemVer metadata.
 - Add a local Windows release command and CI packaging for NSIS and MSI
   installers instead of a raw executable ZIP.

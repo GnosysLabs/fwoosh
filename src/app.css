@@ -16,6 +16,14 @@
   font-display: swap;
 }
 
+@font-face {
+  font-family: "Geist";
+  src: url("/fonts/Geist-UltraLight.woff2") format("woff2");
+  font-weight: 200;
+  font-style: normal;
+  font-display: swap;
+}
+
 /* Fwoosh popup styling. The window is borderless + transparent, so the
    Svelte root provides the visible rounded card. */
 :root {
@@ -35,4 +43,14 @@ body {
   background: transparent;
   overflow: hidden;
   user-select: none;
+}
+
+/* No visible scrollbars anywhere; areas still scroll with wheel, touch and keys. */
+* {
+  scrollbar-width: none !important;
+}
+*::-webkit-scrollbar {
+  display: none !important;
+  width: 0 !important;
+  height: 0 !important;
 }

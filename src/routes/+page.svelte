@@ -58,6 +58,15 @@
   let toast = $state<ToastInfo | null>(null);
   let privateSend = $state(false);
   let activeView = $state<"compose" | "history" | "files" | "devices">("compose");
+  let historyFilter = $state<"clips" | "files">("clips");
+  let editingDeviceName = $state(false);
+  // Link-code dialog: whether someone entered the code, and whether it failed.
+  let pairingCodeUsed = $state(false);
+  let pairingCodeFailed = $state(false);
+  let joiningWithCode = $state(false);
+  // The Send screen's Recent feed keeps its own copy of the latest clips so a
+  // search in History doesn't filter it.
+  let feedClips = $state<ClipDto[]>([]);
   let devices = $state<DeviceDto[]>([]);
   let theme = $state<Theme>("hacker");
   let settingsOpen = $state(false);
@@ -109,7 +118,6 @@
   let settingsMenu = $state<HTMLDivElement | null>(null);
   let settingsButton = $state<HTMLButtonElement | null>(null);
   let devicesButton = $state<HTMLButtonElement | null>(null);
-  let devicesBackButton = $state<HTMLButtonElement | null>(null);
   let pendingJoins = $state<PendingJoinDto[]>([]);
   let resolvingJoinId = $state("");
   let resolvingJoinAction = $state<"approve" | "reject" | "">("");
@@ -137,13 +145,6 @@
       creatingSyncGroup
   );
   let activeLegalDocument = $derived(legalDocument ? legalDocuments[legalDocument] : null);
-  let logoSrc = $derived(
-    theme === "light"
-      ? "/fwoosh_dark.webp"
-      : theme === "onyx" || theme === "melanzana"
-        ? "/fwoosh_onyx.webp"
-        : "/fwoosh_light.webp"
-  );
   let historySearching = $derived(query.trim().length > 0);
   let peerDevices = $derived(devices.filter((d) => !d.is_self));
   let isGroupAdmin = $derived(devices.some((device) => device.is_self && device.is_admin));
@@ -153,6 +154,28 @@
   );
   let transferList = $derived(
     Object.values(transfers).sort((a, b) => (b.started_at ?? 0) - (a.started_at ?? 0))
+  );
+  type RecentItem =
+    | { kind: "clip"; key: string; at: number; clip: ClipDto }
+    | { kind: "file"; key: string; at: number; transfer: TransferView };
+  let recentItems = $derived(
+    (
+      [
+        ...feedClips.slice(0, 8).map(
+          (clip): RecentItem => ({ kind: "clip", key: `c${clip.id}`, at: clip.ts * 1000, clip })
+        ),
+        ...transferList.slice(0, 6).map(
+          (transfer): RecentItem => ({
+            kind: "file",
+            key: `f${transfer.session_id}`,
+            at: transfer.started_at ?? 0,
+            transfer,
+          })
+        ),
+      ] as RecentItem[]
+    )
+      .sort((a, b) => b.at - a.at)
+      .slice(0, 8)
   );
   let visiblePairingPendingJoins = $derived(
     pairingInviteId && pairingNetworkId
@@ -173,6 +196,20 @@
   let pairingSecondsLeft = $derived(Math.max(0, pairingExpiresAt - nowSeconds));
   let pairingExpiryLabel = $derived(formatPairingExpiry(pairingSecondsLeft));
   let relayIsLive = $derived(inRoom && relayStatus.state === "connected");
+  let connectionLabel = $derived(
+    !inRoom
+      ? "Not connected"
+      : relayStatus.state === "connected"
+        ? "Connected"
+        : relayStatus.state === "reconnecting"
+          ? "Reconnecting…"
+          : relayStatus.state === "connecting"
+            ? "Connecting…"
+            : "Offline"
+  );
+  let sendShortcut = $derived(
+    typeof navigator !== "undefined" && /^Mac/.test(navigator.platform) ? "⌘ Enter" : "Ctrl+Enter"
+  );
   let relayIsReconnecting = $derived(
     inRoom && (relayStatus.state === "reconnecting" || relayStatus.state === "connecting")
   );
@@ -190,11 +227,10 @@
   let confettiTimer: ReturnType<typeof setTimeout> | null = null;
 
   interface PairingCodeDto {
-    uri: string;
+    code: string;
     invite_id: string;
     network_id: string;
-    expires_at: number | null;
-    is_permanent: boolean;
+    expires_at: number;
   }
   interface PendingJoinDto {
     request_id: string;
@@ -499,6 +535,16 @@
         })
       );
       unlisteners.push(
+        await listen<string>("link-code-used", (event) => {
+          if (event.payload === pairingInviteId) pairingCodeUsed = true;
+        })
+      );
+      unlisteners.push(
+        await listen<string>("link-code-failed", (event) => {
+          if (event.payload === pairingInviteId) pairingCodeFailed = true;
+        })
+      );
+      unlisteners.push(
         await listen("join-approved", async () => {
           await refreshRoom();
           await refreshSyncGroups();
@@ -763,7 +809,7 @@
           completed_at: existing?.completed_at,
         },
       };
-      activeView = "files";
+      activeView = "compose";
     } catch (e) {
       showStatus("err", String(e));
     } finally {
@@ -805,7 +851,7 @@
         },
       };
       incomingFileOffer = null;
-      activeView = "files";
+      activeView = "compose";
     } catch (e) {
       if (String(e) !== "Save cancelled") {
         showStatus("err", String(e));
@@ -1077,24 +1123,25 @@
   }
 
   function applyPairingCode(code: PairingCodeDto) {
-    pairingUri = code.uri;
+    pairingUri = code.code;
     pairingInviteId = code.invite_id;
     pairingNetworkId = code.network_id;
-    pairingExpiresAt = code.expires_at ?? 0;
-    pairingIsPermanent = code.is_permanent;
-    pairingTemporary = !code.is_permanent;
+    pairingExpiresAt = code.expires_at;
+    pairingIsPermanent = false;
+    pairingCodeUsed = false;
+    pairingCodeFailed = false;
     pairingError = "";
     pairingApprovalMessage = "";
     nowSeconds = Math.floor(Date.now() / 1000);
     showPairing = true;
     pairingQrDataUrl = "";
-    void renderPairingQr(code.uri);
+    void renderPairingQr(`FWOOSH:${code.code}`, code.code);
     startPendingJoinPolling();
   }
 
-  async function renderPairingQr(uri: string) {
+  async function renderPairingQr(payload: string, uri: string) {
     try {
-      const dataUrl = await QRCode.toDataURL(uri, {
+      const dataUrl = await QRCode.toDataURL(payload, {
         errorCorrectionLevel: "M",
         margin: 2,
         width: 320,
@@ -1113,7 +1160,9 @@
     pairingNetworkId = "";
     pairingQrDataUrl = "";
     pairingExpiresAt = 0;
-    pairingIsPermanent = true;
+    pairingIsPermanent = false;
+    pairingCodeUsed = false;
+    pairingCodeFailed = false;
     pairingError = "";
     pairingApprovalMessage = "";
   }
@@ -1158,12 +1207,17 @@
   function openPairingCreator() {
     if (groupTransitionBusy || !activeSyncGroup || !isGroupAdmin) return;
     resetPairingResult();
-    pairingTemporary = false;
-    pairingDurationSeconds = 600;
     showPairing = true;
+    void generatePairingCode();
   }
 
   function closePairingDialog() {
+    // A code nobody has entered yet is withdrawn when the dialog closes. Once
+    // it's been entered, the other device's join request is on its way, so
+    // leave it alone; the request shows up in Devices.
+    if (pairingUri && !pairingCodeUsed && !pairingCodeFailed) {
+      void invoke("cancel_link_code").catch(() => {});
+    }
     showPairing = false;
     pairingError = "";
     stopPendingJoinPolling();
@@ -1214,12 +1268,7 @@
     pairingRefreshing = true;
     pairingError = "";
     try {
-      const code = pairingTemporary
-        ? await invoke<PairingCodeDto>("create_temporary_pairing_code", {
-            expiresInSeconds: pairingDurationSeconds,
-            groupId: targetGroupId,
-          })
-        : await invoke<PairingCodeDto>("new_pairing_code", { groupId: targetGroupId });
+      const code = await invoke<PairingCodeDto>("create_link_code", { groupId: targetGroupId });
       if (!switchingGroup && activeSyncGroup?.id === targetGroupId) applyPairingCode(code);
     } catch (e) {
       pairingError = String(e);
@@ -1229,12 +1278,8 @@
   }
 
   async function copyPairingCode() {
-    if (!pairingUri) return;
-    if (!pairingIsPermanent && pairingExpiresAt <= nowSeconds) {
-      showStatus("err", "This temporary invitation has expired");
-      return;
-    }
-    await copyText(pairingUri, "Pairing code copied");
+    if (!pairingUri || pairingExpiresAt <= nowSeconds) return;
+    await copyText(pairingUri, "Code copied");
   }
 
   async function minimizePopup() {
@@ -1243,12 +1288,27 @@
     await invoke("dismiss_main_window");
   }
 
+  async function saveDeviceLabelInline() {
+    await saveDeviceLabel();
+    if (deviceLabel.trim() === deviceLabelDraft.trim()) editingDeviceName = false;
+  }
+
+  function startDeviceRename() {
+    deviceLabelDraft = deviceLabel;
+    editingDeviceName = true;
+    requestAnimationFrame(() => document.getElementById("device-name")?.focus());
+  }
+
+  function openHistory(filter: "clips" | "files") {
+    historyFilter = filter;
+    activeView = "history";
+  }
+
   function openDevicesView() {
     if (groupTransitionBusy || !activeSyncGroup) return;
     settingsOpen = false;
     activeView = "devices";
     void refreshPendingJoins();
-    requestAnimationFrame(() => devicesBackButton?.focus());
   }
 
   function closeDevicesView() {
@@ -1384,6 +1444,7 @@
     const targetGroupId = activeSyncGroup?.id;
     if (!targetGroupId) {
       clips = [];
+      feedClips = [];
       return;
     }
     try {
@@ -1391,9 +1452,15 @@
         limit: 50,
         networkId: targetGroupId,
       });
-      if (activeSyncGroup?.id === targetGroupId) clips = next;
+      if (activeSyncGroup?.id === targetGroupId) {
+        feedClips = next;
+        if (!query.trim()) clips = next;
+      }
     } catch {
-      if (activeSyncGroup?.id === targetGroupId) clips = [];
+      if (activeSyncGroup?.id === targetGroupId) {
+        clips = [];
+        feedClips = [];
+      }
     }
   }
 
@@ -1453,31 +1520,6 @@
     showStatus("err", `${groupName} was removed from this device and is no longer connected`, 6000);
   }
 
-  async function revokeReusableInvitation() {
-    if (!activeSyncGroup || groupTransitionBusy) return;
-    const groupId = activeSyncGroup.id;
-    if (
-      !(await confirm(
-        "Revoke the reusable invitation for this group? Paired devices stay connected. You can create a fresh invitation later."
-      ))
-    ) {
-      return;
-    }
-    revokingReusableInvitation = true;
-    settingsOpen = false;
-    try {
-      const revoked = await invoke<boolean>("revoke_permanent_pairing_code", { groupId });
-      showStatus(
-        "ok",
-        revoked ? "Reusable invitation revoked" : "There is no active reusable invitation"
-      );
-    } catch (e) {
-      showStatus("err", String(e));
-    } finally {
-      revokingReusableInvitation = false;
-    }
-  }
-
   function openNewSyncGroup() {
     if (groupTransitionBusy) return;
     settingsOpen = false;
@@ -1494,10 +1536,10 @@
       if (newSyncGroupCode.trim()) {
         await invoke("join_sync_group", {
           name: newSyncGroupName,
-          uri: newSyncGroupCode,
+          code: newSyncGroupCode,
           label: preferredDeviceLabel(),
         });
-        showStatus("ok", `Joining ${newSyncGroupName}…`, 4000);
+        showStatus("ok", "Linked. Approve this device on your other device to finish.", 6000);
       } else {
         const code = await invoke<PairingCodeDto>("create_sync_group", {
           name: newSyncGroupName,
@@ -1547,9 +1589,7 @@
         request.invite_id === pairingInviteId &&
         request.network_id === pairingNetworkId
       ) {
-        pairingApprovalMessage = `${request.label} was added to ${networkName}.${
-          pairingIsPermanent ? " This reusable invitation is still ready to use." : ""
-        }`;
+        pairingApprovalMessage = `${request.label} was added to ${networkName}.`;
       } else {
         showStatus("ok", `${request.label} was added to the group`, 4000);
       }
@@ -1808,14 +1848,18 @@
   }
 
   async function joinRoom() {
-    if (!joinUri.trim()) return;
+    if (!joinUri.trim() || joiningWithCode) return;
+    joiningWithCode = true;
+    clearStatus();
     try {
-      await invoke("join_room", { uri: joinUri, label: preferredDeviceLabel() });
+      await invoke("join_room", { code: joinUri, label: preferredDeviceLabel() });
       joinUri = "";
       await refreshSyncGroups();
-      showStatus("ok", "Joining sync group — waiting for the admin to add you…", 4000);
+      showStatus("ok", "Linked. Approve this device on your other device to finish.", 6000);
     } catch (e) {
       showStatus("err", String(e));
+    } finally {
+      joiningWithCode = false;
     }
   }
 
@@ -1829,7 +1873,7 @@
       let permission = await checkCameraPermissions();
       if (permission !== "granted") permission = await requestCameraPermissions();
       if (permission !== "granted") {
-        const message = "Camera access is needed to scan a pairing code";
+        const message = "Camera access is needed to scan an invitation";
         scanFeedback = message;
         scanFeedbackIsError = true;
         showStatus("err", message);
@@ -1839,9 +1883,9 @@
         cameraDirection: "back",
         formats: [Format.QRCode],
       });
-      const scanned = result.content.trim();
-      if (!scanned.startsWith("fwoosh://pair")) {
-        const message = "That QR code is not a Fwoosh pairing invitation";
+      const scanned = result.content.trim().replace(/^FWOOSH:/i, "");
+      if (!/^[0-9A-Za-z]{4}-?[0-9A-Za-z]{4}$/.test(scanned)) {
+        const message = "That QR code isn’t a Fwoosh link code";
         scanFeedback = message;
         scanFeedbackIsError = true;
         showStatus("err", message);
@@ -1852,13 +1896,13 @@
       } else {
         newSyncGroupCode = scanned;
       }
-      scanFeedback = "Pairing invitation scanned";
+      scanFeedback = "Code scanned";
       showStatus("ok", scanFeedback);
     } catch (e) {
       // Native scanners reject when dismissed; a deliberate cancel should not
       // be presented as a pairing failure.
       if (String(e).toLowerCase().includes("cancel")) return;
-      scanFeedback = `Could not scan pairing code: ${String(e)}`;
+      scanFeedback = `Could not scan the invitation: ${String(e)}`;
       scanFeedbackIsError = true;
       showStatus("err", scanFeedback);
     } finally {
@@ -1884,20 +1928,35 @@
 
 <svelte:window on:keydown={onKeydown} on:click={closeSettingsOnOutsideClick} />
 
+{#snippet historyFilterSwitch()}
+  <div class="history-filter" role="tablist" aria-label="Show">
+    <button
+      role="tab"
+      aria-selected={historyFilter === "clips"}
+      class:active={historyFilter === "clips"}
+      onclick={() => (historyFilter = "clips")}>Clips</button
+    >
+    <button
+      role="tab"
+      aria-selected={historyFilter === "files"}
+      class:active={historyFilter === "files"}
+      onclick={() => (historyFilter = "files")}
+    >
+      Files
+      {#if transferList.some((t) => !isTerminalTransfer(t))}
+        <span class="history-filter-dot" aria-label="Transfer in progress"></span>
+      {/if}
+    </button>
+  </div>
+{/snippet}
+
 <div class="card" class:mobile={isMobile} class:file-hover={fileHover} data-tauri-drag-region={isMobile ? undefined : ""}>
   <header class="header" data-tauri-drag-region={isMobile ? undefined : ""}>
-    <div class="title" role="presentation" data-tauri-drag-region={isMobile ? undefined : ""} onmousedown={startLogoDrag}>
-      <img
-        class="brand-logo"
-        src={logoSrc}
-        alt="Fwoosh"
-        width="112"
-        height="32"
-        draggable="false"
-        data-tauri-drag-region={isMobile ? undefined : ""}
-      />
-    </div>
-    <div class="tabs">
+    <span class="header-brand" role="img" aria-label="Fwoosh">
+      <img class="header-brand-mark" src="/fwoosh_mark.webp" alt="" draggable="false" />
+      <img class="header-brand-word" src="/fwoosh_wordmark.webp" alt="" draggable="false" />
+    </span>
+    <nav class="tabs" aria-label="Main">
       <button
         class="tab"
         class:active={activeView === "compose"}
@@ -1910,9 +1969,18 @@
       >
       <button
         class="tab"
-        class:active={activeView === "files"}
-        onclick={() => (activeView = "files")}>Files</button
+        class:active={activeView === "devices"}
+        disabled={!activeSyncGroup || groupTransitionBusy}
+        title={activeSyncGroup ? "Groups and devices" : "Create or join a group first"}
+        onclick={openDevicesView}
       >
+        Devices
+        {#if pendingJoins.length > 0}
+          <span class="tab-badge" aria-label={`${pendingJoins.length} waiting for approval`}>{pendingJoins.length}</span>
+        {/if}
+      </button>
+    </nav>
+    <div class="header-spacer" data-tauri-drag-region={isMobile ? undefined : ""}>
     </div>
     <div class="window-actions" data-tauri-drag-region="false">
       <button
@@ -1947,8 +2015,8 @@
             </div>
           {/if}
           <div class="settings-section">
-            <div class="settings-title">Color scheme</div>
-            <div class="scheme-toggle" role="radiogroup" aria-label="Color scheme">
+            <div class="settings-title">Theme</div>
+            <div class="scheme-toggle" role="radiogroup" aria-label="Theme">
               <button
                 class:active={theme === "hacker"}
                 role="radio"
@@ -1976,48 +2044,30 @@
             </div>
           </div>
           <div class="settings-section">
-            <label class="settings-title" for="stun-servers">STUN servers</label>
-            <textarea
-              id="stun-servers"
-              name="stun-servers"
-              class="settings-textarea"
-              rows="2"
-              autocomplete="off"
-              bind:value={stunServersText}
-              onkeydown={(e) => e.stopPropagation()}
-            ></textarea>
-            <label class="settings-title" for="transfer-timeout">Transfer timeout (minutes)</label>
-            <input
-              id="transfer-timeout"
-              name="transfer-timeout"
-              class="settings-input"
-              type="number"
-              min="1"
-              max="10080"
-              step="1"
-              autocomplete="off"
-              bind:value={transferTimeoutMinutes}
-              onkeydown={(e) => e.stopPropagation()}
-            />
-            <button class="mini-action full" onclick={saveNetworkSettings} disabled={savingNetwork}>
-              {savingNetwork ? "Saving..." : "Save connection settings"}
-            </button>
-            <button
-              class="mini-action full"
-              onclick={runConnectionDiagnostics}
-              disabled={groupTransitionBusy}
-            >
-              {diagnosingNetwork ? "Diagnosing..." : "Diagnose connection"}
-            </button>
-            {#if inRoom}
+            <div class="settings-title">Connection</div>
+            <div class="settings-connection-state" class:live={relayIsLive}>
+              <span class="connection-indicator" class:live={relayIsLive} class:reconnecting={relayIsReconnecting} aria-hidden="true"></span>
+              <span>{connectionLabel}</span>
+            </div>
+            <div class="settings-button-row">
+              {#if inRoom}
+                <button
+                  class="mini-action"
+                  onclick={reconnectRelay}
+                  disabled={groupTransitionBusy || reconnectingRelay}
+                >
+                  {reconnectingRelay ? "Reconnecting…" : "Reconnect"}
+                </button>
+              {/if}
               <button
-                class="mini-action full"
-                onclick={reconnectRelay}
-                disabled={groupTransitionBusy || reconnectingRelay}
+                class="mini-action"
+                onclick={runConnectionDiagnostics}
+                disabled={groupTransitionBusy}
+                title="Checks whether files can travel directly between your devices"
               >
-                {reconnectingRelay ? "Reconnecting..." : "Reconnect relay"}
+                {diagnosingNetwork ? "Testing…" : "Test file transfers"}
               </button>
-            {/if}
+            </div>
             {#if networkDiagnostics}
               <div
                 class="network-diagnostics {networkDiagnostics.severity}"
@@ -2052,14 +2102,41 @@
               </div>
             {/if}
           </div>
-          <div class="settings-section">
-            <div class="settings-title">Legal</div>
-            <div class="settings-legal-actions">
-              <button class="mini-action full" onclick={() => openLegalDocument("terms")}>Terms of Use</button>
-              <button class="mini-action full" onclick={() => openLegalDocument("privacy")}>Privacy Policy</button>
-            </div>
+          <details class="settings-section settings-advanced">
+            <summary class="settings-title">Advanced</summary>
+            <label class="settings-title" for="stun-servers">STUN servers</label>
+            <p class="settings-help">Help devices on different networks connect directly. Separate with commas.</p>
+            <textarea
+              id="stun-servers"
+              name="stun-servers"
+              class="settings-textarea"
+              rows="2"
+              autocomplete="off"
+              bind:value={stunServersText}
+              onkeydown={(e) => e.stopPropagation()}
+            ></textarea>
+            <label class="settings-title" for="transfer-timeout">Give up on a file transfer after (minutes)</label>
+            <input
+              id="transfer-timeout"
+              name="transfer-timeout"
+              class="settings-input"
+              type="number"
+              min="1"
+              max="10080"
+              step="1"
+              autocomplete="off"
+              bind:value={transferTimeoutMinutes}
+              onkeydown={(e) => e.stopPropagation()}
+            />
+            <button class="mini-action full" onclick={saveNetworkSettings} disabled={savingNetwork}>
+              {savingNetwork ? "Saving…" : "Save"}
+            </button>
+          </details>
+          <div class="settings-about">
+            <span>Fwoosh {APP_VERSION}</span>
+            <button class="link-btn" onclick={() => openLegalDocument("terms")}>Terms</button>
+            <button class="link-btn" onclick={() => openLegalDocument("privacy")}>Privacy</button>
           </div>
-          <div class="settings-version">Fwoosh {APP_VERSION}</div>
         </div>
       {/if}
     </div>
@@ -2088,7 +2165,7 @@
           name="clip-text"
           bind:value={text}
           aria-label="Message to send"
-          placeholder="Paste or type a message, or drag and drop a file to securely transfer it."
+          placeholder="Paste, type, or drop a file"
           class="box"
           autocomplete="off"
           data-tauri-drag-region="false"></textarea>
@@ -2098,17 +2175,23 @@
             class="network-target"
             bind:this={devicesButton}
             aria-label={`Manage ${activeSyncGroup.name}${pendingJoins.length > 0 ? `, ${pendingJoins.length} device ${pendingJoins.length === 1 ? "request" : "requests"} waiting for approval` : ""}`}
-            title="Manage groups and devices"
+            title={`Sending to ${activeSyncGroup.name}${peerDevices.length ? `: ${peerDevices.map((d) => d.label).join(", ")}` : ""}`}
             disabled={groupTransitionBusy}
             onclick={openDevicesView}
           >
-            <span class="network-target-prefix">To:</span>
-            <strong>{activeSyncGroup.name}</strong>
-            {#if activeSyncGroup?.is_default}
-              <span class="target-default-badge">Default</span>
+            {#if peerDevices.length > 0}
+              <span class="target-stack" aria-hidden="true">
+                {#each peerDevices.slice(0, 3) as d (d.id)}
+                  <span class="target-avatar">{(d.label.trim().charAt(0) || "?").toUpperCase()}</span>
+                {/each}
+                {#if peerDevices.length > 3}
+                  <span class="target-avatar more">+{peerDevices.length - 3}</span>
+                {/if}
+              </span>
             {/if}
+            <strong>{activeSyncGroup.name}</strong>
             {#if !activeSyncGroup.connected}
-              <span class="target-waiting-badge">Waiting</span>
+              <span class="target-waiting-badge">Awaiting approval</span>
             {/if}
             {#if pendingJoins.length > 0}
               <span class="pending-count" aria-hidden="true">{pendingJoins.length}</span>
@@ -2120,11 +2203,78 @@
           <button
             class="send-btn"
             onclick={send}
+            title={`Send (${sendShortcut})`}
             disabled={groupTransitionBusy || !inRoom || !text.trim()}
           >
             {sending ? "Sending..." : "Send"}
           </button>
         </div>
+
+        <section class="recent-feed" aria-labelledby="recent-title">
+          <div class="recent-head">
+            <h2 id="recent-title" class="recent-title">Recent</h2>
+            {#if recentItems.length > 0}
+              <button class="link-btn" onclick={() => openHistory("clips")}>See all</button>
+            {/if}
+          </div>
+          {#if recentItems.length === 0}
+            <p class="recent-empty">Things you send or receive will show up here.</p>
+          {:else}
+            <div class="recent-list">
+              {#each recentItems as item (item.key)}
+                {#if item.kind === "clip"}
+                  <button class="recent-item" onclick={() => copyClip(item.clip)} title="Click to copy">
+                    <span class="recent-text">{clipPreview(item.clip.text, 140)}</span>
+                    <span class="recent-meta">{item.clip.sender} · {timeAgo(item.clip.ts)} ago</span>
+                  </button>
+                {:else}
+                  {@const t = item.transfer}
+                  <div class="recent-item recent-file" class:failed={t.status === "failed" || t.status === "cancelled" || t.status === "rejected"}>
+                    <span class="recent-file-row">
+                      <svg class="recent-file-icon" viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" />
+                        <path d="M14 2v4a2 2 0 0 0 2 2h4" />
+                      </svg>
+                      <span class="recent-text">{t.file_name}</span>
+                      {#if !isMobile && t.status === "complete" && t.direction === "incoming" && t.path}
+                        <button
+                          class="recent-file-action"
+                          aria-label={`Show ${t.file_name} in folder`}
+                          title="Show in folder"
+                          onclick={() => revealReceivedFile(t)}
+                        >
+                          <svg viewBox="0 0 24 24" aria-hidden="true">
+                            <path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2" />
+                          </svg>
+                        </button>
+                      {:else}
+                        <button
+                          class="recent-file-action"
+                          aria-label={`Details for ${t.file_name}`}
+                          title="Details"
+                          onclick={() => openHistory("files")}
+                        >
+                          <svg viewBox="0 0 24 24" aria-hidden="true">
+                            <path d="m9 18 6-6-6-6" />
+                          </svg>
+                        </button>
+                      {/if}
+                    </span>
+                    {#if !isTerminalTransfer(t)}
+                      <span class="recent-progress" aria-hidden="true">
+                        <span style={`width: ${progressPct(t)}%`}></span>
+                      </span>
+                    {/if}
+                    <span class="recent-meta">
+                      {t.direction === "incoming" ? `From ${t.peer_label || "device"}` : t.direction === "outgoing" ? `To ${t.peer_label || "device"}` : "File"}
+                      · {formatBytes(t.total)} · {t.status === "complete" ? "Done" : !isTerminalTransfer(t) ? `${Math.round(progressPct(t))}%` : transferStatusLabel(t.status)}
+                    </span>
+                  </div>
+                {/if}
+              {/each}
+            </div>
+          {/if}
+        </section>
       {/if}
 
       {#if status !== "idle"}
@@ -2161,9 +2311,8 @@
                   <path d="M11 31h12M17 26v5" />
                 </g>
               </svg>
-              <span class="onboarding-eyebrow">FIRST CONNECTION</span>
               <h2>Bring your devices together</h2>
-              <p>Create a private group for your own devices, or join one with an invitation.</p>
+              <p>Start a private group on this device, then link your other devices with a one-time code.</p>
             </div>
           {:else}
             <p class="muted">Not connected to a group yet.</p>
@@ -2172,19 +2321,21 @@
             <button
               class="ghost"
               class:onboarding-create={!activeSyncGroup}
-              onclick={createRoom}>Create a group</button
+              onclick={createRoom}>Start a new group</button
             >
           </div>
           <div class="divider">
-            <span>{activeSyncGroup ? "or" : "or join with an invitation"}</span>
+            <span>{activeSyncGroup ? "or" : "or enter a code from your other device"}</span>
           </div>
           <div class="onboarding-join-row" class:initial={!activeSyncGroup}>
             <input
               id="pairing-code"
               name="pairing-code"
               class="join-input"
-              aria-label="Pairing code"
-              placeholder="Paste a pairing code..."
+              aria-label="Link code"
+              placeholder="XXXX-XXXX"
+              maxlength="12"
+              autocapitalize="characters"
               bind:value={joinUri}
               autocomplete="off"
               spellcheck="false"
@@ -2194,9 +2345,9 @@
                 class="ghost scan-pair-btn"
                 onclick={() => void scanPairingCode("join")}
                 disabled={scanningPairingCode}
-              >{scanningPairingCode && scanFeedbackTarget === "join" ? "Scanning..." : "Scan QR"}</button>
+              >{scanningPairingCode && scanFeedbackTarget === "join" ? "Scanning..." : "Scan"}</button>
             {/if}
-            <button class="ghost" onclick={joinRoom} disabled={!joinUri.trim()}>Request to join</button>
+            <button class="ghost" onclick={joinRoom} disabled={!joinUri.trim() || joiningWithCode}>{joiningWithCode ? "Linking…" : "Join"}</button>
           </div>
           {#if isMobile && scanFeedbackTarget === "join" && scanFeedback}
             <p class="scan-feedback" class:err={scanFeedbackIsError} role="status">{scanFeedback}</p>
@@ -2207,24 +2358,7 @@
   {:else if activeView === "devices"}
     <main class="devices-view" aria-labelledby="devices-view-title">
       <div class="devices-view-scroll">
-        <div class="devices-view-heading">
-          <button
-            class="devices-back"
-            bind:this={devicesBackButton}
-            aria-label="Back to Send"
-            title="Back to Send"
-            onclick={closeDevicesView}
-          >
-            <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
-              <path d="m15 18-6-6 6-6" />
-            </svg>
-          </button>
-          <div class="devices-heading-copy">
-            <span class="devices-eyebrow">MANAGE CONNECTIONS</span>
-            <h2 id="devices-view-title">Devices</h2>
-            <p>Choose a group, approve requests, and manage who is connected.</p>
-          </div>
-        </div>
+        <h2 id="devices-view-title" class="visually-hidden">Groups and devices</h2>
 
         {#if status !== "idle"}
           <div
@@ -2238,264 +2372,229 @@
           </div>
         {/if}
 
-        <section class="devices-section devices-group-section" aria-labelledby="devices-group-title">
-          <div class="devices-section-heading">
-            <div>
-              <h3 id="devices-group-title">Current group</h3>
-              <p>This is also the destination used by Send.</p>
-            </div>
+        <!-- Groups: one pill per group, the active one is where Send goes. -->
+        <div class="group-pills" role="radiogroup" aria-label="Group to send to">
+          {#each syncGroups as group (group.id)}
             <button
-              class="mini-action group-add"
-              onclick={openNewSyncGroup}
-              disabled={groupTransitionBusy}>New group</button
+              class="group-pill"
+              class:active={group.active}
+              role="radio"
+              aria-checked={group.active}
+              disabled={groupTransitionBusy}
+              title={group.active ? "Sending to this group" : `Switch to ${group.name}`}
+              onclick={() => !group.active && void switchSyncGroup(group.id)}
             >
-          </div>
-          <select
-            class="settings-select devices-group-select"
-            aria-label="Current send destination"
-            value={activeSyncGroup?.id ?? ""}
-            disabled={groupTransitionBusy || syncGroups.length === 0}
-            onchange={(event) => void switchSyncGroup(event.currentTarget.value)}
+              <span class="group-pill-name">{group.name}</span>
+              {#if pendingJoinCount(group.id) > 0}
+                <span class="tab-badge" aria-label={`${pendingJoinCount(group.id)} waiting`}>{pendingJoinCount(group.id)}</span>
+              {/if}
+            </button>
+          {/each}
+          <button
+            class="group-pill group-pill-add"
+            onclick={openNewSyncGroup}
+            disabled={groupTransitionBusy}
+            aria-label="New group"
+            title="Create or join another group"
           >
-            {#if syncGroups.length === 0}
-              <option value="">No groups yet</option>
-            {:else}
-              {#each syncGroups as group (group.id)}
-                <option value={group.id}>
-                  {group.name}{group.is_default ? " · Default" : ""}{pendingJoinCount(group.id) > 0
-                    ? ` · ${pendingJoinCount(group.id)} waiting`
-                    : ""} · {group.member_count} {group.member_count === 1 ? "device" : "devices"}
-                </option>
-              {/each}
-            {/if}
-          </select>
-        </section>
+            <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M12 5v14" />
+              <path d="M5 12h14" />
+            </svg>
+          </button>
+        </div>
 
         {#if activeSyncGroup}
-          <section class="devices-section" aria-labelledby="group-devices-title">
-            <div class="devices-section-heading devices-member-heading">
-              <div>
-                <h3 id="group-devices-title">In {activeSyncGroup.name}</h3>
-                <p>
-                  {activeSyncGroup.connected
-                    ? `${activeSyncGroup.member_count} ${activeSyncGroup.member_count === 1 ? "device" : "devices"} connected`
-                    : "Waiting for this device to be approved"}
-                </p>
-              </div>
-              {#if isGroupAdmin && activeSyncGroup.connected}
-                <button
-                  class="devices-add-action"
-                  onclick={openPairingCreator}
-                  disabled={groupTransitionBusy}
-                >
-                  <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
-                    <path d="M12 5v14" />
-                    <path d="M5 12h14" />
-                  </svg>
-                  Add device
-                </button>
-              {/if}
-            </div>
+          <p class="devices-lede">
+            {activeSyncGroup.connected
+              ? "Anything you send goes to every device in this group."
+              : "Waiting for the group’s admin to approve this device."}
+          </p>
 
-            {#if activeGroupPendingJoins.length > 0}
-              <div class="pending-joins">
-                <span class="recipient-section-title">WAITING FOR APPROVAL</span>
-                {#each activeGroupPendingJoins as request (request.request_id)}
-                  <div class="pending-join-row">
-                    <div class="device-main">
-                      <span class="device-label">{request.label}</span>
-                      <span class="device-meta">
-                        Key {request.fingerprint} · requested {timeAgo(request.received_at)} ago
-                      </span>
-                    </div>
-                    <div class="pending-join-actions">
-                      <button
-                        class="ghost"
-                        disabled={groupTransitionBusy}
-                        onclick={() => rejectJoin(request)}
-                      >{resolvingJoinId === request.request_id && resolvingJoinAction === "reject" ? "Rejecting…" : "Reject"}</button>
-                      <button
-                        class="send-btn"
-                        disabled={groupTransitionBusy}
-                        onclick={() => approveJoin(request)}
-                      >{resolvingJoinId === request.request_id && resolvingJoinAction === "approve" ? "Adding…" : "Approve"}</button>
-                    </div>
-                  </div>
-                {/each}
+          <!-- One list: requests first, then devices, then the add row. -->
+          <div class="device-list">
+            {#each activeGroupPendingJoins as request (request.request_id)}
+              <div class="device-item device-request">
+                <span class="device-avatar request" aria-hidden="true">
+                  <svg class="icon-svg" viewBox="0 0 24 24">
+                    <path d="M12 8v4" />
+                    <path d="M12 16h.01" />
+                    <circle cx="12" cy="12" r="9" />
+                  </svg>
+                </span>
+                <div class="device-main">
+                  <span class="device-label">{request.label}</span>
+                  <span class="device-meta">Wants to join · key {request.fingerprint}</span>
+                </div>
+                <div class="device-item-actions">
+                  <button
+                    class="text-btn"
+                    disabled={groupTransitionBusy}
+                    onclick={() => rejectJoin(request)}
+                  >{resolvingJoinId === request.request_id && resolvingJoinAction === "reject" ? "Declining…" : "Decline"}</button>
+                  <button
+                    class="send-btn small"
+                    disabled={groupTransitionBusy}
+                    onclick={() => approveJoin(request)}
+                  >{resolvingJoinId === request.request_id && resolvingJoinAction === "approve" ? "Adding…" : "Approve"}</button>
+                </div>
               </div>
-            {/if}
+            {/each}
 
             {#if inRoom && devices.length > 0}
-              <div class="device-management-list">
-                {#each devices as d (d.id)}
-                  <div class="device-row">
-                    <span class="device-avatar" aria-hidden="true">
-                      <svg class="icon-svg" viewBox="0 0 24 24">
-                        <rect x="4" y="5" width="16" height="11" rx="2" />
-                        <path d="M9 20h6" />
-                        <path d="M12 16v4" />
-                      </svg>
-                    </span>
+              {#each [...devices].sort((x, y) => Number(y.is_self) - Number(x.is_self)) as d (d.id)}
+                <div class="device-item" class:self={d.is_self}>
+                  <span class="device-avatar" aria-hidden="true">{(d.label.trim().charAt(0) || "?").toUpperCase()}</span>
+                  {#if d.is_self && editingDeviceName}
+                    <div class="device-rename">
+                      <input
+                        id="device-name"
+                        name="device-name"
+                        class="settings-input"
+                        maxlength="48"
+                        autocomplete="off"
+                        aria-label="Device name"
+                        bind:value={deviceLabelDraft}
+                        onkeydown={(event) => {
+                          event.stopPropagation();
+                          if (event.key === "Enter") void saveDeviceLabelInline();
+                          if (event.key === "Escape") editingDeviceName = false;
+                        }}
+                      />
+                      <button
+                        class="send-btn small"
+                        onclick={saveDeviceLabelInline}
+                        disabled={savingDeviceLabel || !deviceLabelDraft.trim()}
+                      >{savingDeviceLabel ? "Saving…" : "Save"}</button>
+                    </div>
+                  {:else}
                     <div class="device-main">
                       <span class="device-label">{d.label}</span>
-                      <span class="device-meta">{d.is_self ? "This device" : `Key ${d.id.slice(0, 8)}`}</span>
+                      <span class="device-meta">
+                        {d.is_self ? "This device" : `Key ${d.id.slice(0, 8)}`}{d.is_admin ? " · Admin" : ""}
+                      </span>
                     </div>
-                    <div class="device-row-actions">
-                      {#if d.is_admin}
-                        <span class="device-role">Admin</span>
-                      {/if}
-                      {#if d.can_revoke}
+                    <div class="device-item-actions">
+                      {#if d.is_self}
+                        <button class="icon-ghost" aria-label="Rename this device" title="Rename this device" onclick={startDeviceRename}>
+                          <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
+                            <path d="M21.17 6.81a1 1 0 0 0-3.99-3.98L3.84 16.17a2 2 0 0 0-.5.83l-1.32 4.35a.5.5 0 0 0 .62.62l4.35-1.32a2 2 0 0 0 .83-.5z" />
+                          </svg>
+                        </button>
+                      {:else if d.can_revoke}
                         <button
-                          class="revoke-btn"
+                          class="text-btn danger"
                           onclick={() => revokeDevice(d.id)}
                           disabled={groupTransitionBusy}
                         >{removingDeviceId === d.id ? "Removing…" : "Remove"}</button>
                       {/if}
                     </div>
-                  </div>
-                {/each}
-              </div>
-            {:else if activeSyncGroup.connected}
-              <div class="devices-empty-state">Refreshing the devices in this group…</div>
+                  {/if}
+                </div>
+              {/each}
             {:else}
-              <div class="devices-empty-state">
-                Once the group admin approves this device, the connected devices will appear here.
+              <div class="device-item device-empty">
+                {activeSyncGroup.connected
+                  ? "Loading devices…"
+                  : "Devices in this group will appear here once you’re approved."}
               </div>
             {/if}
-          </section>
 
-          <section class="devices-section" aria-labelledby="this-device-title">
-            <div class="devices-section-heading">
-              <div>
-                <h3 id="this-device-title">This device</h3>
-                <p>The name other people see in pairing requests and device lists.</p>
-              </div>
-            </div>
-            <div class="settings-row">
-              <input
-                id="device-name"
-                name="device-name"
-                class="settings-input"
-                maxlength="48"
-                autocomplete="off"
-                aria-label="Device name"
-                bind:value={deviceLabelDraft}
-                onkeydown={(event) => {
-                  event.stopPropagation();
-                  if (event.key === "Enter") void saveDeviceLabel();
-                }}
-              />
-              <button
-                class="mini-action"
-                onclick={saveDeviceLabel}
-                disabled={savingDeviceLabel || !deviceLabelDraft.trim()}
-              >
-                {savingDeviceLabel ? "Saving…" : "Save"}
-              </button>
-            </div>
-          </section>
-
-          <section class="devices-section devices-group-management" aria-labelledby="group-details-title">
-            <div class="devices-section-heading">
-              <div>
-                <h3 id="group-details-title">Group details</h3>
-                <p>Rename this group, choose its startup behavior, or disconnect it.</p>
-              </div>
-            </div>
-            <label class="settings-title" for="sync-group-name">Group name</label>
-            <div class="settings-row">
-              <input
-                id="sync-group-name"
-                name="sync-group-name"
-                class="settings-input"
-                maxlength="48"
-                autocomplete="off"
-                bind:value={syncGroupNameDraft}
-                onkeydown={(event) => {
-                  event.stopPropagation();
-                  if (event.key === "Enter") void saveSyncGroupName();
-                }}
-              />
-              <button
-                class="mini-action"
-                onclick={saveSyncGroupName}
-                disabled={groupTransitionBusy || !syncGroupNameDraft.trim()}
-              >
-                {savingSyncGroupName ? "Saving…" : "Rename"}
-              </button>
-            </div>
-
-            <div class="group-default-setting" class:is-default={activeSyncGroup.is_default}>
-              <div>
-                <strong>{activeSyncGroup.is_default ? "Default group" : "Startup group"}</strong>
-                <span>
-                  {activeSyncGroup.is_default
-                    ? "Fwoosh selects this destination when it starts."
-                    : !activeSyncGroup.connected
-                      ? "Finish joining this group before using it as your startup group."
-                      : "Changing the current destination does not change your startup group."}
+            {#if isGroupAdmin && activeSyncGroup.connected}
+              <button class="device-item device-add" onclick={openPairingCreator} disabled={groupTransitionBusy}>
+                <span class="device-avatar add" aria-hidden="true">
+                  <svg class="icon-svg" viewBox="0 0 24 24">
+                    <path d="M12 5v14" />
+                    <path d="M5 12h14" />
+                  </svg>
                 </span>
-              </div>
-              {#if activeSyncGroup.is_default}
-                <span class="default-state" aria-label="This is the default group">Default</span>
-              {:else}
-                <button
-                  class="group-default-action"
-                  onclick={setActiveSyncGroupAsDefault}
-                  disabled={groupTransitionBusy || !activeSyncGroup.connected}
-                >
-                  {settingDefaultGroup
-                    ? "Saving…"
-                    : activeSyncGroup.connected
-                      ? "Make default"
-                      : "Waiting for approval"}
-                </button>
-              {/if}
-            </div>
+                <span class="device-label">Add a device</span>
+              </button>
+            {/if}
+          </div>
 
-            {#if isGroupAdmin}
-              <div class="group-invitation-setting">
+          <!-- Group settings, folded away. -->
+          <details class="group-settings">
+            <summary>
+              <span>Group settings</span>
+            </summary>
+            <div class="group-settings-body">
+              <label class="settings-title" for="sync-group-name">Name</label>
+              <div class="settings-row">
+                <input
+                  id="sync-group-name"
+                  name="sync-group-name"
+                  class="settings-input"
+                  maxlength="48"
+                  autocomplete="off"
+                  bind:value={syncGroupNameDraft}
+                  onkeydown={(event) => {
+                    event.stopPropagation();
+                    if (event.key === "Enter") void saveSyncGroupName();
+                  }}
+                />
+                <button
+                  class="mini-action"
+                  onclick={saveSyncGroupName}
+                  disabled={groupTransitionBusy || !syncGroupNameDraft.trim() || syncGroupNameDraft.trim() === activeSyncGroup.name}
+                >
+                  {savingSyncGroupName ? "Saving…" : "Rename"}
+                </button>
+              </div>
+
+              <div class="setting-line">
                 <div>
-                  <strong>Reusable invitation</strong>
-                  <span>Invalidate the current code. Existing devices stay connected; create a new invitation to add more.</span>
+                  <strong>Default group</strong>
+                  <span>
+                    {activeSyncGroup.is_default
+                      ? "Fwoosh starts with this group selected."
+                      : !activeSyncGroup.connected
+                        ? "Available once you’re approved."
+                        : "Fwoosh starts with a different group."}
+                  </span>
                 </div>
                 <button
-                  class="group-invitation-revoke"
-                  onclick={revokeReusableInvitation}
-                  disabled={groupTransitionBusy}
+                  class="switch"
+                  role="switch"
+                  aria-checked={activeSyncGroup.is_default}
+                  aria-label="Default group"
+                  onclick={() => !activeSyncGroup?.is_default && void setActiveSyncGroupAsDefault()}
+                  disabled={activeSyncGroup.is_default || groupTransitionBusy || !activeSyncGroup.connected}
+                  title={activeSyncGroup.is_default ? "To change this, turn it on for another group" : "Make this the default group"}
+                ></button>
+              </div>
+
+
+              <div class="setting-line danger-line">
+                <div>
+                  <strong>{isGroupAdmin ? "Delete group" : "Leave group"}</strong>
+                  <span>
+                    {isGroupAdmin && otherGroupDeviceCount > 0
+                      ? `Remove the other ${otherGroupDeviceCount === 1 ? "device" : `${otherGroupDeviceCount} devices`} first so they aren’t left without an admin.`
+                      : isGroupAdmin
+                        ? "Removes this group from this device."
+                        : "Removes this group from this device. You’ll need a new invitation to rejoin."}
+                  </span>
+                </div>
+                <button
+                  class="text-btn danger"
+                  onclick={removeActiveSyncGroup}
+                  disabled={groupTransitionBusy || (isGroupAdmin && otherGroupDeviceCount > 0)}
                 >
-                  {revokingReusableInvitation ? "Revoking…" : "Revoke code"}
+                  {removingSyncGroup ? "Removing…" : isGroupAdmin ? "Delete" : "Leave"}
                 </button>
               </div>
-            {/if}
-
-            {#if isGroupAdmin && otherGroupDeviceCount > 0}
-              <p class="group-remove-guidance" role="note">
-                Remove the other {otherGroupDeviceCount === 1 ? "device" : `${otherGroupDeviceCount} devices`} first. This prevents them from being left in a group with no admin.
-              </p>
-            {/if}
-            <button
-              class="group-remove"
-              onclick={removeActiveSyncGroup}
-              disabled={groupTransitionBusy || (isGroupAdmin && otherGroupDeviceCount > 0)}
-              title={isGroupAdmin && otherGroupDeviceCount > 0
-                ? "Remove the other devices first"
-                : undefined}
-            >
-              {removingSyncGroup
-                ? "Removing…"
-                : isGroupAdmin
-                  ? "Delete group from this device"
-                  : "Leave group on this device"}
-            </button>
-          </section>
+            </div>
+          </details>
         {/if}
       </div>
     </main>
-  {:else if activeView === "files"}
+  {:else if activeView === "history" && historyFilter === "files"}
     <div class="files">
       <div class="files-toolbar">
-        <span class="files-title">Recent transfers</span>
+        {@render historyFilterSwitch()}
+        <span class="toolbar-gap"></span>
+        <button class="mini-action files-send" onclick={chooseFileForSend} disabled={groupTransitionBusy || !activeSyncGroup}>Send a file</button>
         <button
           class="danger-icon-btn"
           aria-label="Clear recent transfers"
@@ -2504,11 +2603,11 @@
           onclick={() => (confirmDeleteAllFilesOpen = true)}
         >
           <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M10 11v6" />
+            <path d="M14 11v6" />
+            <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" />
             <path d="M3 6h18" />
-            <path d="M8 6V4h8v2" />
-            <path d="M7 6l1 15h8l1-15" />
-            <path d="M10 10v7" />
-            <path d="M14 10v7" />
+            <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
           </svg>
         </button>
       </div>
@@ -2647,19 +2746,23 @@
           {/each}
         </div>
       {:else}
-        <div class="files-empty muted">No recent transfers.</div>
+        <div class="files-empty muted">
+          <strong>No transfers yet</strong>
+          <span>Drop a file anywhere on this window, or use Send a file. Files go straight to the other device and aren’t kept on a server.</span>
+        </div>
       {/if}
     </div>
   {:else}
     <div class="history">
       <div class="history-toolbar">
+        {@render historyFilterSwitch()}
         <input
           id="history-search"
           name="history-search"
           class="search"
           type="search"
           aria-label="Search history"
-          placeholder="Search history..."
+          placeholder="Search history"
           bind:value={query}
           autocomplete="off"
           oninput={search} />
@@ -2671,11 +2774,11 @@
           onclick={() => (confirmDeleteAllOpen = true)}
         >
           <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M10 11v6" />
+            <path d="M14 11v6" />
+            <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" />
             <path d="M3 6h18" />
-            <path d="M8 6V4h8v2" />
-            <path d="M7 6l1 15h8l1-15" />
-            <path d="M10 10v7" />
-            <path d="M14 10v7" />
+            <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
           </svg>
         </button>
       </div>
@@ -2691,7 +2794,15 @@
         </div>
       {/if}
       {#if clips.length === 0}
-        <div class="empty muted">No clips yet.</div>
+        <div class="empty muted">
+          {#if historySearching}
+            <strong>No matches</strong>
+            <span>Try a different word.</span>
+          {:else}
+            <strong>No history yet</strong>
+            <span>Text you send or receive shows up here. Click any item to copy it again.</span>
+          {/if}
+        </div>
       {:else}
         <div class="clip-list" role="list" aria-label="Clipboard history">
           {#each clips as c (c.id)}
@@ -2700,11 +2811,11 @@
                 class="clip-body"
                 onclick={() => copyClip(c)}
                 aria-label={`Copy clip: ${clipPreview(c.text)}`}
-                title="Copy to clipboard"
+                title="Click to copy"
               >
-                <span class="clip-action">Copy clip</span>
                 <span class="clip-text" class:searching={historySearching}>{clipPreview(c.text)}</span>
-                <span class="clip-meta">{timeAgo(c.ts)} - {c.sender}</span>
+                <span class="clip-meta">{c.sender} · {timeAgo(c.ts)} ago</span>
+                <span class="clip-action" aria-hidden="true">Copy</span>
               </button>
               <button
                 class="clip-del"
@@ -2729,7 +2840,6 @@
     <nav class="mobile-nav" aria-label="Main navigation">
       <button class:active={activeView === "compose"} onclick={() => (activeView = "compose")}>Send</button>
       <button class:active={activeView === "history"} onclick={() => (activeView = "history")}>History</button>
-      <button class:active={activeView === "files"} onclick={() => (activeView = "files")}>Files</button>
       <button
         class:active={activeView === "devices"}
         disabled={!activeSyncGroup}
@@ -2789,9 +2899,9 @@
         onclick={(event) => event.stopPropagation()}
         onkeydown={(event) => event.stopPropagation()}
       >
-        <h3 id="new-sync-group-title">New sync group</h3>
+        <h3 id="new-sync-group-title">New group</h3>
         <p class="muted small">
-          Create a fresh group, or paste an invitation to join an existing one.
+          Give it a name. To join a group you already have on another device, enter the code it shows.
         </p>
         <label class="settings-title" for="new-sync-group-name">Group name</label>
         <input
@@ -2803,23 +2913,24 @@
           placeholder="Work, Friends, Family…"
           bind:value={newSyncGroupName}
         />
-        <label class="settings-title" for="new-sync-group-code">Pairing code <span>(optional)</span></label>
-        <textarea
+        <label class="settings-title" for="new-sync-group-code">Link code <span>(optional)</span></label>
+        <input
           id="new-sync-group-code"
           name="new-sync-group-code"
-          class="settings-textarea group-code-input"
-          rows="3"
+          class="settings-input link-code-input"
+          maxlength="12"
           autocomplete="off"
+          autocapitalize="characters"
           spellcheck="false"
-          placeholder="Paste a pairing code to join…"
+          placeholder="XXXX-XXXX"
           bind:value={newSyncGroupCode}
-        ></textarea>
+        />
         {#if isMobile}
           <button
             class="ghost scan-pair-btn"
             onclick={() => void scanPairingCode("new-group")}
             disabled={scanningPairingCode}
-          >{scanningPairingCode && scanFeedbackTarget === "new-group" ? "Scanning..." : "Scan QR invitation"}</button>
+          >{scanningPairingCode && scanFeedbackTarget === "new-group" ? "Scanning..." : "Scan code"}</button>
           {#if scanFeedbackTarget === "new-group" && scanFeedback}
             <p class="scan-feedback" class:err={scanFeedbackIsError} role="status">{scanFeedback}</p>
           {/if}
@@ -2835,7 +2946,7 @@
           >
             {creatingSyncGroup
               ? newSyncGroupCode.trim()
-                ? "Joining…"
+                ? "Linking…"
                 : "Creating…"
               : newSyncGroupCode.trim()
                 ? "Join group"
@@ -2853,11 +2964,11 @@
       tabindex="0"
       onclick={closePairingDialog}
       onkeydown={(e) => {
-        if (e.key === "Escape" || e.key === "Enter") closePairingDialog();
+        if (e.key === "Escape") closePairingDialog();
       }}
     >
       <div
-        class="pairing-card"
+        class="pairing-card link-card"
         role="dialog"
         tabindex="-1"
         aria-modal="true"
@@ -2865,56 +2976,36 @@
         onclick={(e) => e.stopPropagation()}
         onkeydown={(e) => e.stopPropagation()}
       >
-        {#if pairingUri}
-          <div class="pairing-heading">
-            <div>
-              <span class="pairing-eyebrow" class:temporary={!pairingIsPermanent}>
-                {pairingIsPermanent ? "REUSABLE INVITATION" : "TEMPORARY INVITATION"}
-              </span>
-              <h3 id="pairing-title">Invitation ready</h3>
-            </div>
-            <span class="pairing-group-label">{networkName}</span>
-          </div>
+        <h3 id="pairing-title">Add a device to {networkName}</h3>
 
-          <div class="pairing-validity" class:temporary={!pairingIsPermanent} role="status">
-            {#if pairingIsPermanent}
-              <svg class="pairing-validity-icon" viewBox="0 0 24 24" aria-hidden="true">
-                <path d="M7.5 7.5h8.2a4.3 4.3 0 0 1 0 8.6H14" />
-                <path d="m16.5 5-2.5 2.5 2.5 2.5" />
-                <path d="M16.5 16.1H8.3a4.3 4.3 0 0 1 0-8.6H10" />
-                <path d="m7.5 18.6 2.5-2.5-2.5-2.5" />
-              </svg>
-              <div>
-                <strong>Works until revoked</strong>
-                <span>It can be reused, but every device still needs your approval.</span>
-              </div>
-            {:else}
-              <svg class="pairing-validity-icon" viewBox="0 0 24 24" aria-hidden="true">
-                <circle cx="12" cy="12" r="8.5" />
-                <path d="M12 7.5V12l3 2" />
-              </svg>
-              <div>
-                <strong>{pairingExpiryLabel === "expired" ? "Invitation expired" : `Expires in ${pairingExpiryLabel}`}</strong>
-                <span>After that, no one can use this invitation to add another device. Devices already added stay in the group.</span>
-              </div>
-            {/if}
-          </div>
-
-          {#if pairingQrDataUrl}
-            <div class="pairing-qr-frame">
+        {#if pairingUri && !pairingCodeFailed}
+          {#if !pairingCodeUsed}
+            <p class="link-intro">
+              On the new device, open Fwoosh and enter this code.
+            </p>
+            <button
+              class="link-code"
+              class:expired={pairingSecondsLeft <= 0}
+              onclick={copyPairingCode}
+              title="Copy code"
+              aria-label={`Link code ${pairingUri}. Click to copy.`}
+            >{pairingUri}</button>
+            <p class="link-meta" role="status">
+              {pairingSecondsLeft <= 0
+                ? "This code expired."
+                : `Works once · expires in ${pairingExpiryLabel}`}
+            </p>
+            {#if pairingQrDataUrl && pairingSecondsLeft > 0}
               <img
-                class="pairing-qr"
+                class="link-qr"
                 src={pairingQrDataUrl}
-                alt="Pairing QR code"
-                width="148"
-                height="148"
+                alt="QR code for the link code"
+                width="112"
+                height="112"
                 draggable="false"
               />
-            </div>
-          {:else}
-            <div class="pairing-qr-placeholder" role="status">Generating QR code…</div>
+            {/if}
           {/if}
-          <code class="pair-code">{pairingUri}</code>
 
           <div class="pairing-approval-region" aria-live="polite" aria-atomic="false">
             {#if pairingApprovalMessage}
@@ -2926,111 +3017,59 @@
               </div>
             {/if}
             {#if visiblePairingPendingJoins.length > 0}
-              <div class="pairing-approval-heading">
-                <strong>Approval needed</strong>
-                <span>Confirm that you recognize each device before adding it.</span>
-              </div>
               {#each visiblePairingPendingJoins as request (request.request_id)}
                 <div class="pairing-approval-card">
                   <div class="pairing-request-device">
                     <span>{request.label}</span>
-                    <small>Key {request.fingerprint} · requested {timeAgo(request.received_at)} ago</small>
+                    <small>Wants to join · key {request.fingerprint}</small>
                   </div>
                   <div class="pairing-request-actions">
                     <button
                       class="ghost"
                       disabled={groupTransitionBusy}
                       onclick={() => rejectJoin(request)}
-                    >{resolvingJoinId === request.request_id && resolvingJoinAction === "reject" ? "Rejecting…" : "Reject"}</button>
+                    >{resolvingJoinId === request.request_id && resolvingJoinAction === "reject" ? "Declining…" : "Decline"}</button>
                     <button
                       class="send-btn"
                       disabled={groupTransitionBusy}
                       onclick={() => approveJoin(request)}
-                    >
-                      {resolvingJoinId === request.request_id && resolvingJoinAction === "approve" ? "Adding…" : "Add device"}
-                    </button>
+                    >{resolvingJoinId === request.request_id && resolvingJoinAction === "approve" ? "Adding…" : "Approve"}</button>
                   </div>
                 </div>
               {/each}
-            {:else if !pairingApprovalMessage}
+            {:else if pairingCodeUsed && !pairingApprovalMessage}
               <div class="pairing-awaiting-request" role="status">
                 <span class="pairing-awaiting-dot" aria-hidden="true"></span>
-                Waiting for a device to open this invitation…
+                Code entered. Waiting for the device’s request…
+              </div>
+            {:else if !pairingApprovalMessage && pairingSecondsLeft > 0}
+              <div class="pairing-awaiting-request" role="status">
+                <span class="pairing-awaiting-dot" aria-hidden="true"></span>
+                Waiting for the code to be entered…
               </div>
             {/if}
           </div>
-          <div class="pairing-result-actions">
-            <button class="ghost" onclick={closePairingDialog}>Done</button>
-            <button
-              class="send-btn"
-              onclick={copyPairingCode}
-              disabled={groupTransitionBusy || (!pairingIsPermanent && pairingSecondsLeft <= 0)}
-            >
-              {pairingIsPermanent || pairingSecondsLeft > 0 ? "Copy invitation" : "Expired"}
-            </button>
+        {:else if pairingCodeFailed}
+          <div class="pairing-error" role="alert">
+            Someone entered a code that didn’t match, so this one stopped working. Get a new code to try again.
           </div>
+        {:else if pairingError}
+          <div class="pairing-error" role="alert">{pairingError}</div>
         {:else}
-          <span class="pairing-eyebrow">ADD A DEVICE</span>
-          <h3 id="pairing-title">Invite a device to {networkName}</h3>
-          <p class="muted small pairing-intro">
-            Choose how long the invitation should work. You’ll approve the device before it joins the group.
-          </p>
-
-          <div class="pairing-option" class:temporary={pairingTemporary}>
-            <label class="pairing-checkbox-row">
-              <input type="checkbox" bind:checked={pairingTemporary} />
-              <span class="pairing-checkbox-copy">
-                <strong>Make this invitation temporary</strong>
-                <span>People can use it to add a device only until it expires.</span>
-              </span>
-            </label>
-            <button
-              type="button"
-              class="pairing-help"
-              aria-label="People can use a temporary invitation to add a device only until it expires. Devices already added remain in the group."
-              data-tooltip="Before it expires, someone can scan or open this invitation and ask you to add their device. After it expires, they can’t. Devices you already approved stay in the group."
-            >?</button>
-          </div>
-
-          {#if pairingTemporary}
-            <div class="pairing-expiry-picker">
-              <label for="pairing-duration">Invitation expires after</label>
-              <select id="pairing-duration" bind:value={pairingDurationSeconds}>
-                <option value={600}>10 minutes</option>
-                <option value={3600}>1 hour</option>
-                <option value={86400}>24 hours</option>
-                <option value={604800}>7 days</option>
-                <option value={2592000}>30 days</option>
-              </select>
-            </div>
-            <div class="pairing-temporary-preview" role="status">
-              <svg class="pairing-validity-icon" viewBox="0 0 24 24" aria-hidden="true">
-                <circle cx="12" cy="12" r="8.5" />
-                <path d="M12 7.5V12l3 2" />
-              </svg>
-              <span><strong>Temporary mode is on.</strong> People can use this invitation only until its countdown ends.</span>
-            </div>
-          {:else}
-            <p class="pairing-permanent-note">
-              Reusable until revoked—best for adding your own devices.
-            </p>
-          {/if}
-
-          {#if pairingError}
-            <div class="pairing-error" role="alert">{pairingError}</div>
-          {/if}
-
-          <div class="pairing-setup-actions">
-            <button class="ghost" onclick={closePairingDialog} disabled={pairingRefreshing}>Cancel</button>
-            <button class="send-btn" onclick={generatePairingCode} disabled={groupTransitionBusy}>
-              {pairingRefreshing
-                ? "Generating…"
-                : pairingTemporary
-                  ? "Generate temporary invitation"
-                  : "Generate invitation"}
-            </button>
+          <div class="pairing-awaiting-request" role="status">
+            <span class="pairing-awaiting-dot" aria-hidden="true"></span>
+            Creating a code…
           </div>
         {/if}
+
+        <div class="pairing-result-actions">
+          <button class="ghost" onclick={closePairingDialog}>Done</button>
+          {#if pairingCodeFailed || pairingError || pairingApprovalMessage || (pairingUri && pairingSecondsLeft <= 0)}
+            <button class="send-btn" onclick={generatePairingCode} disabled={groupTransitionBusy || pairingRefreshing}>
+              {pairingRefreshing ? "Creating…" : pairingApprovalMessage ? "Add another" : "New code"}
+            </button>
+          {/if}
+        </div>
       </div>
     </div>
   {/if}
@@ -3128,7 +3167,7 @@
         onkeydown={(e) => e.stopPropagation()}
       >
         <h3 id="send-file-title">
-          {pendingFile.grant_id ? "Send file" : "Choose recipient"}
+          {pendingFile.grant_id ? "Send file" : "Send a file"}
         </h3>
         {#if pendingFile.grant_id}
           <div class="transfer-file-card">
@@ -3136,11 +3175,11 @@
           </div>
         {:else}
           <p class="muted small recipient-flow-help">
-            Select a device, then choose the file you want to send.
+            Pick a device. You’ll choose the file next.
           </p>
         {/if}
         <div class="recipient-list">
-          <span class="recipient-section-title">DEVICES IN {networkName.toUpperCase()}</span>
+          <span class="recipient-section-title">Send to</span>
           {#if peerDevices.length > 0}
             {#each peerDevices as d (d.id)}
               <button
@@ -3202,7 +3241,7 @@
         <div class="transfer-file-card">
           <span class="transfer-file">{incomingFileOffer.file_name}</span>
           <span class="transfer-meta">
-            {incomingFileOffer.sender_label} - {formatBytes(incomingFileOffer.size)}
+            From {incomingFileOffer.sender_label} · {formatBytes(incomingFileOffer.size)}
           </span>
         </div>
         <div class="dialog-actions">
@@ -3219,7 +3258,7 @@
 
   {#if fileHover}
     <div class="drop-overlay" aria-hidden="true">
-      <div class="drop-target">Drop file</div>
+      <div class="drop-target">Drop to send</div>
     </div>
   {/if}
 
@@ -3260,41 +3299,37 @@
       <div class="footer-tools" data-tauri-drag-region="false">
         <button
           class="footer-tool"
-          aria-label="Send a file"
           title="Send a file"
           onclick={chooseFileForSend}
           disabled={groupTransitionBusy || !activeSyncGroup}
         >
           <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M6.5 3.5h7l4 4v13h-11z" />
-            <path d="M13.5 3.5v4h4" />
+            <path d="m20 11.5-7.8 7.8a5 5 0 0 1-7.1-7.1l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7l-8.5 8.5a1.7 1.7 0 0 1-2.4-2.4l7.8-7.8" />
           </svg>
+          <span>Browse</span>
         </button>
-        <label class="private-toggle" class:active={privateSend} title="Send privately">
+        <label class="private-toggle" class:active={privateSend}>
           <input
             type="checkbox"
             bind:checked={privateSend}
             aria-label="Send privately"
             aria-describedby="private-mode-help"
           />
-          <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M3 10.5h2l1.1 4.1a2.8 2.8 0 0 0 5.4-.2l.5-1.9.5 1.9a2.8 2.8 0 0 0 5.4.2l1.1-4.1h2" />
-            <path d="M5.3 11h5.8M12.9 11h5.8M11.1 12h1.8" />
-          </svg>
+          <span class="private-switch" aria-hidden="true"></span>
+          <span>Incognito</span>
           <span id="private-mode-help" class="private-tooltip" role="tooltip">
-            Skips local history and asks the relay not to cache. If the receiver is offline now,
-            it will not arrive.
+            Skips history on every device and isn’t held for offline devices. Devices that are
+            offline right now won’t get it.
           </span>
         </label>
       </div>
     {/if}
     <div class="footer-security" aria-label="End-to-end encrypted connection status">
-      <span class="security-fragment" title="End-to-end encrypted">
+      <span class="security-fragment" title="End-to-end encrypted: only your devices can read what you send">
         <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
           <rect x="5" y="11" width="14" height="10" rx="2" />
           <path d="M8 11V8a4 4 0 0 1 8 0v3" />
         </svg>
-        E2E
       </span>
       <span
         class="connection-indicator"
@@ -7606,5 +7641,1728 @@
     .card.mobile .private-tooltip {
       display: none;
     }
+  }
+  /* ------------------------------------------------------------------
+     Glass skin.
+     Kept last and scoped under `html[data-theme] .card` so it outranks the
+     per-theme rules above without touching component logic. Each theme
+     defines an aurora (the light behind the pane) plus glass tints; every
+     surface below is built from the same few tokens.
+     ------------------------------------------------------------------ */
+  :global(html[data-theme]) .card {
+    --window-radius: 26px;
+    /* In-page surfaces sit on an already-soft gradient, so they skip the
+       backdrop blur (it also caused edge bands in WebView2 at fractional
+       display scaling). Only floating menus and dialogs blur. */
+    --glass-blur: none;
+    --glass-blur-strong: blur(34px) saturate(170%);
+    isolation: isolate;
+    background:
+      var(--aurora-a),
+      var(--aurora-b),
+      var(--aurora-c),
+      var(--aurora-d),
+      var(--glass-base);
+    box-shadow:
+      inset 0 1px 0 var(--glass-spec),
+      inset 0 0 0 1px var(--glass-edge);
+    font-family: "Segoe UI Variable Text", "Segoe UI Variable", "SF Pro Text", -apple-system, "Geist", system-ui, sans-serif;
+    color: var(--text);
+  }
+  :global(html[data-theme]) .card::before {
+    inset: 0;
+    border: 1px solid var(--glass-edge);
+    border-radius: var(--window-radius);
+    box-shadow: none;
+    background: linear-gradient(180deg, var(--glass-sheen) 0%, transparent 22%);
+  }
+
+  /* Dark (default) — cool ink glass lit by teal, lime and indigo. */
+  :global(html[data-theme="hacker"]) .card {
+    --glass-base: #070b10;
+    --aurora-a: radial-gradient(120% 70% at 8% -6%, rgba(45, 212, 191, 0.34), transparent 58%);
+    --aurora-b: radial-gradient(70% 55% at 100% 8%, rgba(190, 255, 40, 0.2), transparent 62%);
+    --aurora-c: radial-gradient(90% 60% at 24% 108%, rgba(99, 88, 246, 0.42), transparent 64%);
+    --aurora-d: radial-gradient(60% 50% at 104% 86%, rgba(56, 189, 248, 0.2), transparent 60%);
+    --glass-hi: rgba(255, 255, 255, 0.085);
+    --glass-lo: rgba(255, 255, 255, 0.035);
+    --glass-float: rgba(14, 20, 28, 0.62);
+    --glass-edge: rgba(255, 255, 255, 0.13);
+    --glass-spec: rgba(255, 255, 255, 0.16);
+    --glass-sheen: rgba(255, 255, 255, 0.05);
+    --glass-shadow: rgba(0, 0, 0, 0.32);
+    --panel: rgba(16, 22, 30, 0.7);
+    --panel-raised: rgba(255, 255, 255, 0.1);
+    --field: rgba(255, 255, 255, 0.045);
+    --field-strong: rgba(255, 255, 255, 0.075);
+    --line: rgba(255, 255, 255, 0.12);
+    --line-soft: rgba(255, 255, 255, 0.07);
+    --line-strong: rgba(212, 255, 58, 0.5);
+    --text: #e6ecef;
+    --text-strong: #ffffff;
+    --muted: rgba(230, 236, 239, 0.62);
+    --muted-soft: rgba(230, 236, 239, 0.4);
+    --accent: #d4ff3a;
+    --accent-hover: #e2ff74;
+    --accent-text: #0b1400;
+    --mint: #7cf0c8;
+    --mint-panel: rgba(124, 240, 200, 0.12);
+    --danger: #ff8a8a;
+    --danger-panel: rgba(255, 90, 90, 0.12);
+    --danger-line: rgba(255, 138, 138, 0.38);
+    --focus: rgba(212, 255, 58, 0.22);
+  }
+
+  /* Light — frosted white over cyan, blush and butter. */
+  :global(html[data-theme="light"]) .card {
+    --glass-base: #eef2f7;
+    --aurora-a: radial-gradient(120% 70% at 6% -8%, rgba(94, 234, 255, 0.62), transparent 58%);
+    --aurora-b: radial-gradient(70% 55% at 102% 6%, rgba(255, 182, 218, 0.62), transparent 60%);
+    --aurora-c: radial-gradient(90% 60% at 26% 110%, rgba(255, 222, 140, 0.6), transparent 64%);
+    --aurora-d: radial-gradient(60% 50% at 104% 88%, rgba(167, 139, 250, 0.36), transparent 60%);
+    --glass-hi: rgba(255, 255, 255, 0.66);
+    --glass-lo: rgba(255, 255, 255, 0.4);
+    --glass-float: rgba(255, 255, 255, 0.72);
+    --glass-edge: rgba(40, 70, 100, 0.14);
+    --glass-spec: rgba(255, 255, 255, 0.95);
+    --glass-sheen: rgba(255, 255, 255, 0.35);
+    --glass-shadow: rgba(32, 52, 82, 0.1);
+    --panel: rgba(255, 255, 255, 0.72);
+    --panel-raised: rgba(255, 255, 255, 0.85);
+    --field: rgba(255, 255, 255, 0.5);
+    --field-strong: rgba(255, 255, 255, 0.62);
+    --line: rgba(20, 44, 66, 0.1);
+    --line-soft: rgba(20, 44, 66, 0.07);
+    --line-strong: rgba(0, 150, 160, 0.45);
+    --text: #1a2e3a;
+    --text-strong: #0b1d27;
+    --muted: rgba(26, 46, 58, 0.62);
+    --muted-soft: rgba(26, 46, 58, 0.42);
+    --accent: #00a9b4;
+    --accent-hover: #14bfc9;
+    --accent-text: #032326;
+    --mint: #008f99;
+    --mint-panel: rgba(0, 169, 180, 0.12);
+    --danger: #c0392b;
+    --danger-panel: rgba(255, 220, 220, 0.6);
+    --danger-line: rgba(192, 57, 43, 0.3);
+    --focus: rgba(0, 169, 180, 0.2);
+  }
+
+  /* Onyx — smoked glass, monochrome light. */
+  :global(html[data-theme="onyx"]) .card {
+    --glass-base: #050506;
+    --aurora-a: radial-gradient(110% 60% at 50% -14%, rgba(255, 255, 255, 0.13), transparent 60%);
+    --aurora-b: radial-gradient(60% 50% at 104% 30%, rgba(180, 190, 210, 0.08), transparent 60%);
+    --aurora-c: radial-gradient(80% 50% at 0% 110%, rgba(255, 255, 255, 0.07), transparent 62%);
+    --aurora-d: linear-gradient(transparent, transparent);
+    --glass-hi: rgba(255, 255, 255, 0.07);
+    --glass-lo: rgba(255, 255, 255, 0.025);
+    --glass-float: rgba(12, 12, 14, 0.7);
+    --glass-edge: rgba(255, 255, 255, 0.12);
+    --glass-spec: rgba(255, 255, 255, 0.16);
+    --glass-sheen: rgba(255, 255, 255, 0.04);
+    --glass-shadow: rgba(0, 0, 0, 0.45);
+    --panel: rgba(14, 14, 16, 0.74);
+    --panel-raised: rgba(255, 255, 255, 0.1);
+    --field: rgba(255, 255, 255, 0.04);
+    --field-strong: rgba(255, 255, 255, 0.07);
+    --line: rgba(255, 255, 255, 0.12);
+    --line-soft: rgba(255, 255, 255, 0.07);
+    --line-strong: rgba(255, 255, 255, 0.5);
+    --text: #e4e4e6;
+    --text-strong: #ffffff;
+    --muted: rgba(228, 228, 230, 0.58);
+    --muted-soft: rgba(228, 228, 230, 0.38);
+    --accent: #ffffff;
+    --accent-hover: #ffffff;
+    --accent-text: #050506;
+    --mint: #ffffff;
+    --mint-panel: rgba(255, 255, 255, 0.08);
+    --danger: #ff9b9b;
+    --danger-panel: rgba(255, 255, 255, 0.05);
+    --danger-line: rgba(255, 155, 155, 0.32);
+    --focus: rgba(255, 255, 255, 0.18);
+  }
+
+  /* Melanzana — plum glass lit pink and mint. */
+  :global(html[data-theme="melanzana"]) .card {
+    --glass-base: #0d0510;
+    --aurora-a: radial-gradient(120% 70% at 8% -8%, rgba(255, 120, 200, 0.36), transparent 58%);
+    --aurora-b: radial-gradient(70% 55% at 102% 10%, rgba(110, 231, 200, 0.18), transparent 60%);
+    --aurora-c: radial-gradient(90% 60% at 30% 110%, rgba(150, 40, 170, 0.5), transparent 64%);
+    --aurora-d: radial-gradient(60% 50% at 104% 86%, rgba(255, 140, 170, 0.18), transparent 60%);
+    --glass-hi: rgba(255, 230, 248, 0.085);
+    --glass-lo: rgba(255, 230, 248, 0.035);
+    --glass-float: rgba(26, 10, 30, 0.66);
+    --glass-edge: rgba(255, 210, 240, 0.14);
+    --glass-spec: rgba(255, 220, 244, 0.18);
+    --glass-sheen: rgba(255, 220, 244, 0.05);
+    --glass-shadow: rgba(10, 0, 12, 0.4);
+    --panel: rgba(28, 10, 32, 0.72);
+    --panel-raised: rgba(255, 220, 244, 0.1);
+    --field: rgba(255, 220, 244, 0.045);
+    --field-strong: rgba(255, 220, 244, 0.075);
+    --line: rgba(255, 200, 236, 0.13);
+    --line-soft: rgba(255, 200, 236, 0.075);
+    --line-strong: rgba(255, 155, 216, 0.55);
+    --text: #f1e4ef;
+    --text-strong: #fff6fd;
+    --muted: rgba(241, 228, 239, 0.62);
+    --muted-soft: rgba(241, 228, 239, 0.4);
+    --accent: #ff9bd8;
+    --accent-hover: #ffbde6;
+    --accent-text: #2a0020;
+    --mint: #9ef2d6;
+    --mint-panel: rgba(158, 242, 214, 0.12);
+    --danger: #ff9aa6;
+    --danger-panel: rgba(255, 90, 120, 0.12);
+    --danger-line: rgba(255, 154, 166, 0.38);
+    --focus: rgba(255, 155, 216, 0.22);
+  }
+
+  /* ---- Chrome ---- */
+  :global(html[data-theme]) .card .header {
+    background: transparent;
+    border-bottom: 1px solid var(--line-soft);
+    box-shadow: none;
+  }
+
+  /* ---- Pane surfaces: content that sits on the glass ---- */
+  :global(html[data-theme]) .card .box,
+  :global(html[data-theme]) .card .clip,
+  :global(html[data-theme]) .card .transfer-item,
+  :global(html[data-theme]) .card .transfer-file-card,
+  :global(html[data-theme]) .card .recipient-button,
+  :global(html[data-theme]) .card .network-diagnostics,
+  :global(html[data-theme]) .card .relay-banner {
+    background: linear-gradient(180deg, var(--glass-hi), var(--glass-lo));
+    border: 1px solid var(--glass-edge);
+    box-shadow:
+      inset 0 1px 0 var(--glass-spec),
+      0 10px 30px -12px var(--glass-shadow);
+    backdrop-filter: var(--glass-blur);
+    -webkit-backdrop-filter: var(--glass-blur);
+  }
+  :global(html[data-theme]) .card .box {
+    border-radius: 20px;
+    font-weight: 450;
+    letter-spacing: -0.005em;
+    caret-color: var(--accent);
+  }
+  :global(html[data-theme]) .card .box:focus,
+  :global(html[data-theme]) .card .search:focus,
+  :global(html[data-theme]) .card .join-input:focus,
+  :global(html[data-theme]) .card .settings-input:focus,
+  :global(html[data-theme]) .card .settings-textarea:focus {
+    border-color: var(--line-strong);
+    box-shadow:
+      inset 0 1px 0 var(--glass-spec),
+      0 0 0 3px var(--focus);
+    outline: none;
+  }
+  :global(html[data-theme]) .card .clip {
+    border-radius: 16px;
+  }
+  :global(html[data-theme]) .card .clip-text {
+    font-weight: 500;
+    color: var(--text-strong);
+  }
+  :global(html[data-theme]) .card .clip-del {
+    background: transparent;
+    border-left: 1px solid var(--line-soft);
+    color: var(--muted-soft);
+  }
+  :global(html[data-theme]) .card .clip-del:hover {
+    background: var(--danger-panel);
+    color: var(--danger);
+  }
+  :global(html[data-theme]) .card .recipient-button:hover:not(:disabled),
+  :global(html[data-theme]) .card .recipient-button:focus-visible {
+    background: linear-gradient(180deg, var(--panel-raised), var(--glass-lo));
+    border-color: var(--line-strong);
+  }
+
+  /* ---- Floating glass: menus, dialogs, toasts ---- */
+  :global(html[data-theme]) .card .settings-menu,
+  :global(html[data-theme]) .card .pairing-card,
+  :global(html[data-theme]) .card .confirm-dialog,
+  :global(html[data-theme]) .card .transfer-dialog,
+  :global(html[data-theme]) .card .group-dialog,
+  :global(html[data-theme]) .card .legal-dialog,
+  :global(html[data-theme]) .card .toast,
+  :global(html[data-theme]) .card .private-tooltip {
+    background: linear-gradient(180deg, var(--glass-hi), transparent 60%), var(--glass-float);
+    border: 1px solid var(--glass-edge);
+    box-shadow:
+      inset 0 1px 0 var(--glass-spec),
+      0 24px 60px -16px var(--glass-shadow),
+      0 2px 8px var(--glass-shadow);
+    backdrop-filter: var(--glass-blur-strong);
+    -webkit-backdrop-filter: var(--glass-blur-strong);
+    color: var(--text);
+  }
+  :global(html[data-theme]) .card .private-tooltip::after {
+    background: var(--glass-float);
+    border-color: var(--glass-edge);
+  }
+  :global(html[data-theme]) .card .pairing-overlay,
+  :global(html[data-theme]) .card .modal-overlay,
+  :global(html[data-theme]) .card .drop-overlay {
+    background: color-mix(in srgb, var(--glass-base) 40%, transparent);
+    backdrop-filter: blur(8px) saturate(120%);
+    -webkit-backdrop-filter: blur(8px) saturate(120%);
+  }
+  :global(html[data-theme]) .card .drop-target {
+    background: linear-gradient(180deg, var(--glass-hi), var(--glass-lo));
+    border: 1.5px dashed var(--line-strong);
+    color: var(--text-strong);
+    font-weight: 500;
+    backdrop-filter: var(--glass-blur);
+    -webkit-backdrop-filter: var(--glass-blur);
+  }
+
+  /* ---- Controls ---- */
+  :global(html[data-theme]) .card .tabs {
+    background: var(--field);
+    border: 1px solid var(--glass-edge);
+    box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.12);
+    backdrop-filter: var(--glass-blur);
+    -webkit-backdrop-filter: var(--glass-blur);
+  }
+  :global(html[data-theme]) .card .tab {
+    background: transparent;
+    border: 1px solid transparent;
+    box-shadow: none;
+    color: var(--muted);
+    font-weight: 550;
+    transition:
+      background 0.18s ease,
+      color 0.18s ease,
+      box-shadow 0.18s ease;
+  }
+  :global(html[data-theme]) .card .tab:hover {
+    background: transparent;
+    border-color: transparent;
+    color: var(--text-strong);
+  }
+  :global(html[data-theme]) .card .tab.active {
+    background: linear-gradient(180deg, var(--panel-raised), var(--glass-lo));
+    border-color: var(--glass-edge);
+    color: var(--text-strong);
+    box-shadow:
+      inset 0 1px 0 var(--glass-spec),
+      0 2px 8px -2px var(--glass-shadow);
+  }
+
+  :global(html[data-theme]) .card .icon-btn,
+  :global(html[data-theme]) .card .minimize-btn,
+  :global(html[data-theme]) .card .danger-icon-btn,
+  :global(html[data-theme]) .card .transfer-cancel,
+  :global(html[data-theme]) .card .toast-dismiss {
+    background: linear-gradient(180deg, var(--glass-hi), var(--glass-lo));
+    border: 1px solid var(--glass-edge);
+    border-radius: 13px;
+    color: var(--muted);
+    box-shadow: inset 0 1px 0 var(--glass-spec);
+    backdrop-filter: var(--glass-blur);
+    -webkit-backdrop-filter: var(--glass-blur);
+  }
+  :global(html[data-theme]) .card .icon-btn:hover,
+  :global(html[data-theme]) .card .icon-btn:focus-visible,
+  :global(html[data-theme]) .card .icon-btn[aria-expanded="true"],
+  :global(html[data-theme]) .card .transfer-cancel:hover,
+  :global(html[data-theme]) .card .toast-dismiss:hover {
+    background: linear-gradient(180deg, var(--panel-raised), var(--glass-lo));
+    border-color: var(--glass-edge);
+    color: var(--text-strong);
+    transform: none;
+  }
+  :global(html[data-theme]) .card .danger-icon-btn {
+    color: var(--danger);
+  }
+  :global(html[data-theme]) .card .danger-icon-btn:hover:not(:disabled),
+  :global(html[data-theme]) .card .danger-icon-btn:focus-visible {
+    background: var(--danger-panel);
+    border-color: var(--danger-line);
+    color: var(--danger);
+  }
+
+  :global(html[data-theme]) .card .search,
+  :global(html[data-theme]) .card .join-input,
+  :global(html[data-theme]) .card .settings-input,
+  :global(html[data-theme]) .card .settings-textarea,
+  :global(html[data-theme]) .card .settings-select,
+  :global(html[data-theme]) .card .pair-code {
+    background: var(--field);
+    border: 1px solid var(--glass-edge);
+    color: var(--text);
+    box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.1);
+    backdrop-filter: var(--glass-blur);
+    -webkit-backdrop-filter: var(--glass-blur);
+  }
+
+  :global(html[data-theme]) .card .scheme-toggle button,
+  :global(html[data-theme]) .card .mini-action,
+  :global(html[data-theme]) .card .ghost,
+  :global(html[data-theme]) .card .pair-btn {
+    background: linear-gradient(180deg, var(--glass-hi), var(--glass-lo));
+    border: 1px solid var(--glass-edge);
+    color: var(--text);
+    font-weight: 550;
+    box-shadow: inset 0 1px 0 var(--glass-spec);
+    text-shadow: none;
+  }
+  :global(html[data-theme]) .card .scheme-toggle button.active,
+  :global(html[data-theme]) .card .mini-action:hover:not(:disabled),
+  :global(html[data-theme]) .card .ghost:hover,
+  :global(html[data-theme]) .card .pair-btn:hover {
+    background:
+      linear-gradient(180deg, var(--glass-spec), transparent 70%),
+      var(--mint-panel);
+    border-color: var(--line-strong);
+    color: var(--text-strong);
+    box-shadow:
+      inset 0 1px 0 var(--glass-spec),
+      0 0 0 3px var(--focus);
+  }
+
+  /* The one bright thing: the send button is lit glass in the accent. */
+  :global(html[data-theme]) .card .send-btn {
+    background:
+      linear-gradient(180deg, rgba(255, 255, 255, 0.42), rgba(255, 255, 255, 0) 55%),
+      var(--accent);
+    border: 1px solid color-mix(in srgb, var(--accent) 70%, white);
+    color: var(--accent-text);
+    font-weight: 650;
+    letter-spacing: 0.005em;
+    text-shadow: none;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.6),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.12),
+      0 10px 28px -8px color-mix(in srgb, var(--accent) 60%, transparent);
+  }
+  :global(html[data-theme]) .card .send-btn:hover:not(:disabled) {
+    background:
+      linear-gradient(180deg, rgba(255, 255, 255, 0.5), rgba(255, 255, 255, 0) 55%),
+      var(--accent-hover);
+    border-color: color-mix(in srgb, var(--accent) 60%, white);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.7),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.12),
+      0 14px 34px -8px color-mix(in srgb, var(--accent) 75%, transparent);
+  }
+  :global(html[data-theme]) .card .send-btn:disabled {
+    opacity: 0.5;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.4);
+  }
+  :global(html[data-theme]) .card .toast {
+    color: var(--text);
+  }
+
+  :global(html[data-theme]) .card .danger-btn {
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.28), rgba(255, 255, 255, 0) 60%), #d9443a;
+    border: 1px solid rgba(255, 160, 150, 0.6);
+    color: #ffffff;
+    font-weight: 600;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.4);
+  }
+
+  /* Badges and quiet text */
+  :global(html[data-theme]) .card .target-default-badge,
+  :global(html[data-theme]) .card .default-state {
+    background: var(--mint-panel);
+    border-color: var(--line-strong);
+    color: var(--mint);
+    font-weight: 600;
+    letter-spacing: 0.02em;
+  }
+  :global(html[data-theme]) .card .transfer-track {
+    background: var(--field-strong);
+  }
+  :global(html[data-theme]) .card .transfer-fill {
+    background: linear-gradient(90deg, var(--mint), var(--accent));
+  }
+
+  @media (prefers-reduced-transparency: reduce) {
+    :global(html[data-theme]) .card {
+      --glass-hi: var(--panel);
+      --glass-lo: var(--panel);
+      --glass-float: var(--panel);
+    }
+  }
+
+  /* ------------------------------------------------------------------
+     UX pass: header without a logo, Devices tab, labeled compose tools,
+     plain-language status, grouped settings.
+     ------------------------------------------------------------------ */
+  :global(html[data-theme]) .card .header {
+    grid-template-columns: auto auto minmax(0, 1fr) auto;
+  }
+  .header-spacer {
+    align-self: stretch;
+    min-width: 0;
+  }
+  :global(html[data-theme]) .card .tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 12px;
+  }
+  :global(html[data-theme]) .card .tab:disabled {
+    opacity: 0.4;
+    cursor: default;
+  }
+  .tab-badge {
+    min-width: 16px;
+    height: 16px;
+    padding: 0 4px;
+    display: inline-grid;
+    place-items: center;
+    border-radius: 999px;
+    background: var(--accent);
+    color: var(--accent-text);
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1;
+    box-sizing: border-box;
+  }
+
+  /* No eyebrow labels in all caps anywhere. */
+  :global(html[data-theme]) .card .files-title,
+  :global(html[data-theme]) .card .device-role,
+  :global(html[data-theme]) .card .target-waiting-badge,
+  :global(html[data-theme]) .card .recipient-section-title,
+  :global(html[data-theme]) .card .initial-setup .divider,
+  :global(html[data-theme]) .card .transfer-details-panel dt {
+    text-transform: none;
+    letter-spacing: 0;
+  }
+  :global(html[data-theme]) .card .files-title,
+  :global(html[data-theme]) .card .recipient-section-title {
+    color: var(--muted);
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  /* ---- Compose ---- */
+  .network-target-count {
+    color: var(--muted);
+    font-weight: 400;
+    white-space: nowrap;
+  }
+  :global(html[data-theme]) .card .network-target-prefix {
+    color: var(--muted);
+  }
+
+  :global(html[data-theme]) .card .footer-tools {
+    gap: 4px;
+  }
+  :global(html[data-theme]) .card .footer-tool,
+  :global(html[data-theme]) .card .footer-tools .private-toggle {
+    width: auto;
+    height: 26px;
+    padding: 0 10px 0 8px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    color: var(--muted);
+    font: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    white-space: nowrap;
+    transform: none;
+  }
+  :global(html[data-theme]) .card .footer-tool .icon-svg {
+    width: 14px;
+    height: 14px;
+  }
+  :global(html[data-theme]) .card .footer-tool:hover:not(:disabled),
+  :global(html[data-theme]) .card .footer-tool:focus-visible,
+  :global(html[data-theme]) .card .footer-tools .private-toggle:hover,
+  :global(html[data-theme]) .card .footer-tools .private-toggle:focus-within {
+    background: var(--field-strong);
+    border-color: var(--glass-edge);
+    color: var(--text-strong);
+    transform: none;
+  }
+  :global(html[data-theme]) .card .footer-tools .private-toggle.active {
+    color: var(--text-strong);
+    transform: none;
+  }
+  .private-switch {
+    position: relative;
+    width: 22px;
+    height: 12px;
+    flex: none;
+    border-radius: 999px;
+    background: var(--field-strong);
+    box-shadow: inset 0 0 0 1px var(--line);
+    transition: background 0.18s ease;
+  }
+  .private-switch::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--muted);
+    transition:
+      transform 0.18s ease,
+      background 0.18s ease;
+  }
+  .private-toggle.active .private-switch {
+    background: var(--accent);
+    box-shadow: none;
+  }
+  .private-toggle.active .private-switch::after {
+    background: var(--accent-text);
+    transform: translateX(10px);
+  }
+
+  :global(html[data-theme]) .card .security-fragment {
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 500;
+    letter-spacing: 0;
+  }
+  .connection-label {
+    color: var(--muted);
+    font-size: 12px;
+    white-space: nowrap;
+  }
+
+  /* ---- History ---- */
+  :global(html[data-theme]) .card .clip-body {
+    position: relative;
+    padding: 11px 64px 11px 14px;
+    gap: 4px;
+  }
+  :global(html[data-theme]) .card .clip-meta {
+    color: var(--muted);
+    font-size: 12px;
+  }
+  :global(html[data-theme]) .card .clip-action {
+    position: absolute;
+    top: 50%;
+    right: 10px;
+    padding: 4px 9px;
+    border: 1px solid var(--glass-edge);
+    border-radius: 999px;
+    background: var(--field-strong);
+    color: var(--text-strong);
+    font-size: 11px;
+    font-weight: 600;
+    opacity: 0;
+    transform: translateY(-50%);
+    transition: opacity 0.15s ease;
+    pointer-events: none;
+  }
+  :global(html[data-theme]) .card .clip-body:hover .clip-action,
+  :global(html[data-theme]) .card .clip-body:focus-visible .clip-action {
+    opacity: 1;
+  }
+  @media (hover: none) {
+    :global(html[data-theme]) .card .clip-action {
+      display: none;
+    }
+    :global(html[data-theme]) .card .clip-body {
+      padding-right: 14px;
+    }
+  }
+
+  :global(html[data-theme]) .card .empty,
+  :global(html[data-theme]) .card .files-empty {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 36px 28px;
+    text-align: center;
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.5;
+  }
+  :global(html[data-theme]) .card .empty strong,
+  :global(html[data-theme]) .card .files-empty strong {
+    color: var(--text-strong);
+    font-size: 15px;
+    font-weight: 600;
+  }
+  :global(html[data-theme]) .card .empty span,
+  :global(html[data-theme]) .card .files-empty span {
+    max-width: 300px;
+  }
+
+  /* ---- Files ---- */
+  :global(html[data-theme]) .card .files-toolbar {
+    grid-template-columns: 1fr auto 44px;
+  }
+  :global(html[data-theme]) .card .files-send {
+    height: 36px;
+    padding: 0 14px;
+  }
+
+  /* ---- Devices ---- */
+  .devices-back {
+    display: none;
+  }
+  :global(html[data-theme]) .card .devices-heading-copy h2 {
+    margin: 0;
+  }
+
+  /* ---- Settings ---- */
+  .settings-connection-state {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--text);
+    font-size: 13px;
+  }
+  .settings-button-row {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+    gap: 8px;
+  }
+  .settings-button-row .mini-action {
+    min-height: 34px;
+  }
+  .settings-help {
+    margin: -4px 0 2px;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.4;
+  }
+  .settings-advanced summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    cursor: pointer;
+    list-style: none;
+  }
+  .settings-advanced summary::-webkit-details-marker {
+    display: none;
+  }
+  .settings-advanced summary::after {
+    content: "";
+    width: 7px;
+    height: 7px;
+    margin-right: 4px;
+    border-right: 1.5px solid currentColor;
+    border-bottom: 1.5px solid currentColor;
+    transform: rotate(45deg) translateY(-2px);
+    transition: transform 0.18s ease;
+  }
+  .settings-advanced[open] summary::after {
+    transform: rotate(-135deg) translateY(-2px);
+  }
+  .settings-advanced:not([open]) {
+    gap: 0;
+  }
+  .settings-about {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding-top: 10px;
+    color: var(--muted-soft);
+    font-size: 12px;
+  }
+  .settings-about span {
+    margin-right: auto;
+  }
+  .link-btn {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--muted);
+    font: inherit;
+    cursor: pointer;
+  }
+  .link-btn:hover,
+  .link-btn:focus-visible {
+    color: var(--text-strong);
+    text-decoration: underline;
+    outline: none;
+  }
+
+  /* Fixes from review */
+  :global(html[data-theme]) .card .header {
+    position: relative;
+    z-index: 20;
+  }
+  :global(html[data-theme]) .card .settings-connection-state .connection-indicator {
+    position: static;
+    width: 8px;
+    height: 8px;
+    flex: none;
+    box-shadow: none;
+  }
+  :global(html[data-theme]) .card .devices-view-heading {
+    display: block;
+    padding-bottom: 10px;
+  }
+  :global(html[data-theme]) .card .devices-heading-copy h2 {
+    font-size: 17px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+
+  /* ---- History as one grouped list instead of full-width boxes ---- */
+  :global(html[data-theme]) .card .clip-list {
+    gap: 0;
+    padding: 4px;
+    border: 1px solid var(--glass-edge);
+    border-radius: 18px;
+    background: linear-gradient(180deg, var(--glass-hi), var(--glass-lo));
+    box-shadow:
+      inset 0 1px 0 var(--glass-spec),
+      0 10px 30px -14px var(--glass-shadow);
+    backdrop-filter: var(--glass-blur);
+    -webkit-backdrop-filter: var(--glass-blur);
+    flex: 0 1 auto;
+    min-height: 0;
+    box-sizing: border-box;
+  }
+  :global(html[data-theme]) .card .clip {
+    position: relative;
+    min-height: 0;
+    border: 0;
+    border-radius: 13px;
+    background: transparent;
+    box-shadow: none;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    overflow: visible;
+    transition: background 0.15s ease;
+  }
+  /* Hairline between rows, inset so it doesn't touch the panel edge. */
+  :global(html[data-theme]) .card .clip + .clip::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 12px;
+    right: 12px;
+    height: 1px;
+    background: var(--line-soft);
+    pointer-events: none;
+  }
+  :global(html[data-theme]) .card .clip:hover,
+  :global(html[data-theme]) .card .clip:focus-within {
+    background: var(--field-strong);
+  }
+  :global(html[data-theme]) .card .clip:hover::before,
+  :global(html[data-theme]) .card .clip:hover + .clip::before {
+    opacity: 0;
+  }
+  :global(html[data-theme]) .card .clip-body {
+    padding: 10px 44px 10px 12px;
+    gap: 3px;
+  }
+  :global(html[data-theme]) .card .clip-text {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    font-size: 13.5px;
+    line-height: 1.4;
+    white-space: normal;
+    word-break: break-word;
+  }
+  :global(html[data-theme]) .card .clip-meta {
+    font-size: 11.5px;
+    color: var(--muted-soft);
+  }
+  :global(html[data-theme]) .card .clip-body:hover .clip-meta::after,
+  :global(html[data-theme]) .card .clip-body:focus-visible .clip-meta::after {
+    content: " · Click to copy";
+    color: var(--accent);
+  }
+  :global(html[data-theme]) .card .clip-action {
+    display: none;
+  }
+  :global(html[data-theme]) .card .clip-del {
+    position: absolute;
+    top: 50%;
+    right: 8px;
+    width: 28px;
+    min-width: 28px;
+    height: 28px;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--muted);
+    opacity: 0;
+    transform: translateY(-50%);
+    transition:
+      opacity 0.15s ease,
+      background 0.15s ease,
+      color 0.15s ease;
+  }
+  :global(html[data-theme]) .card .clip-del .icon-svg {
+    width: 14px;
+    height: 14px;
+  }
+  :global(html[data-theme]) .card .clip:hover .clip-del,
+  :global(html[data-theme]) .card .clip:focus-within .clip-del {
+    opacity: 1;
+  }
+  :global(html[data-theme]) .card .clip-del:hover,
+  :global(html[data-theme]) .card .clip-del:focus-visible {
+    background: var(--danger-panel);
+    color: var(--danger);
+    outline: none;
+  }
+  @media (hover: none) {
+    :global(html[data-theme]) .card .clip-del {
+      opacity: 0.6;
+    }
+    :global(html[data-theme]) .card .clip-body:hover .clip-meta::after {
+      content: none;
+    }
+  }
+
+  /* ---- Logo at the left of the header: big faint arrows behind the wordmark ---- */
+  .header-brand {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    flex: none;
+    /* Line the wordmark up with the left edge of the content panel below. */
+    margin: 0 8px 0 19px;
+    pointer-events: none;
+    user-select: none;
+  }
+  .header-brand-mark {
+    position: absolute;
+    left: -31px;
+    top: 48%;
+    height: 62px;
+    width: auto;
+    transform: translateY(-50%);
+    opacity: 0.2;
+  }
+  .header-brand-word {
+    position: relative;
+    /* Sit the wordmark's baseline on the tab labels' baseline (12px text). */
+    top: -1.5px;
+    height: 13px;
+    width: auto;
+    filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.5));
+  }
+  /* The wordmark is white; flip it to dark on the light theme. */
+  :global(html[data-theme="light"]) .header-brand-word {
+    filter: invert(1) drop-shadow(0 1px 2px rgba(20, 20, 40, 0.2));
+  }
+  :global(html[data-theme="light"]) .header-brand-mark {
+    opacity: 0.3;
+  }
+  /* Halfshell only: a single black shadow under the arrows. */
+  :global(html[data-theme="hacker"]) .header-brand-mark {
+    /* Dim the arrows with brightness rather than alpha, so the shadow keeps
+       full strength instead of fading along with them. */
+    opacity: 1;
+    filter: brightness(0.35) drop-shadow(0 3px 4px rgba(0, 0, 0, 0.5));
+  }
+
+  /* Make room for the wordmark between the tabs and the window buttons. */
+  :global(html[data-theme]) .card:not(.mobile) .header {
+    padding: 10px 12px 10px 14px;
+    gap: 6px;
+  }
+  :global(html[data-theme]) .card:not(.mobile) .tabs {
+    gap: 1px;
+    margin-left: 14px;
+  }
+  :global(html[data-theme]) .card:not(.mobile) .tab {
+    padding: 0 9px;
+  }
+  :global(html[data-theme]) .card:not(.mobile) .window-actions {
+    gap: 4px;
+  }
+  :global(html[data-theme]) .card:not(.mobile) .window-actions .icon-btn {
+    width: 34px;
+    height: 34px;
+    border-radius: 11px;
+  }
+  :global(html[data-theme]) .card:not(.mobile) .window-actions .icon-btn .icon-svg {
+    width: 17px;
+    height: 17px;
+  }
+
+  /* Rows must keep their height when the list overflows and scrolls. */
+  :global(html[data-theme]) .card .clip,
+  :global(html[data-theme]) .card .transfer-item,
+  :global(html[data-theme]) .card .device-row {
+    flex-shrink: 0;
+  }
+
+  /* ---- Smaller Send box that grows with its content ---- */
+  :global(html[data-theme]) .card:not(.mobile) .box,
+  :global(html[data-theme]) .card.mobile .box {
+    flex: 0 0 auto;
+    height: auto;
+    min-height: 104px;
+    max-height: 210px;
+    field-sizing: content;
+    padding: 16px 18px;
+    font-size: 15px;
+    line-height: 1.45;
+  }
+  :global(html[data-theme]) .card .compose {
+    min-height: 0;
+  }
+
+  /* ---- Recent feed ---- */
+  .recent-feed {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 6px;
+  }
+  .recent-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    padding: 0 4px;
+  }
+  .recent-title {
+    margin: 0;
+    color: var(--muted);
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .recent-head .link-btn {
+    font-size: 12px;
+  }
+  .recent-empty {
+    margin: 0;
+    padding: 18px 16px;
+    border: 1px dashed var(--line);
+    border-radius: 16px;
+    color: var(--muted-soft);
+    font-size: 13px;
+    text-align: center;
+  }
+  .recent-list {
+    min-height: 0;
+    overflow-y: auto;
+    padding: 4px;
+    border: 1px solid var(--glass-edge);
+    border-radius: 18px;
+    background: linear-gradient(180deg, var(--glass-hi), var(--glass-lo));
+    box-shadow:
+      inset 0 1px 0 var(--glass-spec),
+      0 10px 30px -14px var(--glass-shadow);
+    display: flex;
+    flex-direction: column;
+  }
+  .recent-item {
+    position: relative;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    width: 100%;
+    padding: 9px 12px;
+    border: 0;
+    border-radius: 13px;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    box-sizing: border-box;
+    transition: background 0.15s ease;
+  }
+  .recent-file {
+    cursor: default;
+  }
+  .recent-item + .recent-item::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 12px;
+    right: 12px;
+    height: 1px;
+    background: var(--line-soft);
+  }
+  .recent-item:hover,
+  .recent-item:focus-visible {
+    background: var(--field-strong);
+    outline: none;
+  }
+  .recent-item:hover::before,
+  .recent-item:hover + .recent-item::before {
+    opacity: 0;
+  }
+  .recent-text {
+    min-width: 0;
+    overflow: hidden;
+    color: var(--text-strong);
+    font-size: 13.5px;
+    line-height: 1.35;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .recent-meta {
+    color: var(--muted-soft);
+    font-size: 11.5px;
+  }
+  button.recent-item:hover .recent-meta::after,
+  button.recent-item:focus-visible .recent-meta::after {
+    content: " · Click to copy";
+    color: var(--accent);
+  }
+  .recent-file-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .recent-file-row .recent-text {
+    flex: 1 1 auto;
+  }
+  .recent-file-icon,
+  .recent-file-action svg {
+    width: 15px;
+    height: 15px;
+    flex: none;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.75;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .recent-file-icon {
+    color: var(--muted);
+  }
+  .recent-file-action {
+    width: 26px;
+    height: 26px;
+    flex: none;
+    display: grid;
+    place-items: center;
+    margin: -4px -4px -4px 0;
+    padding: 0;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .recent-file-action:hover,
+  .recent-file-action:focus-visible {
+    background: var(--field-strong);
+    color: var(--text-strong);
+    outline: none;
+  }
+  .recent-file.failed .recent-meta {
+    color: var(--danger);
+  }
+  .recent-progress {
+    display: block;
+    height: 3px;
+    margin: 2px 0 1px;
+    border-radius: 999px;
+    background: var(--field-strong);
+    overflow: hidden;
+  }
+  .recent-progress span {
+    display: block;
+    height: 100%;
+    border-radius: inherit;
+    background: linear-gradient(90deg, var(--mint), var(--accent));
+    transition: width 0.3s ease;
+  }
+
+  /* ---- History: Clips / Files switch ---- */
+  :global(html[data-theme]) .card .history-toolbar,
+  :global(html[data-theme]) .card .files-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  :global(html[data-theme]) .card .history-toolbar .search {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  :global(html[data-theme]) .card .history-toolbar .danger-icon-btn,
+  :global(html[data-theme]) .card .files-toolbar .danger-icon-btn {
+    flex: none;
+  }
+  .toolbar-gap {
+    flex: 1 1 auto;
+  }
+  .history-filter {
+    flex: none;
+    display: inline-flex;
+    gap: 2px;
+    padding: 3px;
+    border: 1px solid var(--glass-edge);
+    border-radius: 999px;
+    background: var(--field);
+  }
+  .history-filter button {
+    position: relative;
+    height: 30px;
+    padding: 0 11px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--muted);
+    font: inherit;
+    font-size: 12px;
+    font-weight: 550;
+    cursor: pointer;
+  }
+  .history-filter button:hover {
+    color: var(--text-strong);
+  }
+  .history-filter button.active {
+    background: linear-gradient(180deg, var(--panel-raised), var(--glass-lo));
+    border-color: var(--glass-edge);
+    color: var(--text-strong);
+    box-shadow: inset 0 1px 0 var(--glass-spec);
+  }
+  .history-filter-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+
+  /* ---- Recipient chip next to Send ---- */
+  :global(html[data-theme]) .card .network-target {
+    height: 38px;
+    max-width: calc(100% - 140px);
+    padding: 0 12px 0 5px;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    border: 1px solid var(--glass-edge);
+    border-radius: 999px;
+    background: linear-gradient(180deg, var(--glass-hi), var(--glass-lo));
+    box-shadow: inset 0 1px 0 var(--glass-spec);
+    color: var(--text-strong);
+    font-size: 13px;
+    transition:
+      background 0.15s ease,
+      border-color 0.15s ease;
+  }
+  :global(html[data-theme]) .card .network-target:has(.target-stack) {
+    padding-left: 5px;
+  }
+  :global(html[data-theme]) .card .network-target:not(:has(.target-stack)) {
+    padding-left: 14px;
+  }
+  :global(html[data-theme]) .card .network-target:hover:not(:disabled),
+  :global(html[data-theme]) .card .network-target:focus-visible {
+    background: linear-gradient(180deg, var(--panel-raised), var(--glass-lo));
+    outline: none;
+  }
+  :global(html[data-theme]) .card .network-target strong {
+    min-width: 0;
+    overflow: hidden;
+    font-weight: 550;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .target-stack {
+    display: inline-flex;
+    flex: none;
+  }
+  .target-avatar {
+    width: 26px;
+    height: 26px;
+    display: grid;
+    place-items: center;
+    border-radius: 50%;
+    background:
+      linear-gradient(180deg, var(--glass-spec), transparent 70%),
+      var(--mint-panel);
+    box-shadow:
+      0 0 0 2px var(--glass-base),
+      inset 0 0 0 1px var(--glass-edge);
+    color: var(--text-strong);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1;
+  }
+  .target-avatar + .target-avatar {
+    margin-left: -7px;
+  }
+  .target-avatar.more {
+    background: var(--field-strong);
+    color: var(--muted);
+    font-size: 10px;
+  }
+  :global(html[data-theme]) .card .network-target-chevron {
+    width: 14px;
+    height: 14px;
+    color: var(--muted);
+  }
+
+  /* ================= Devices page ================= */
+  .visually-hidden {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+  .group-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .group-pill {
+    height: 34px;
+    max-width: 100%;
+    padding: 0 14px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border: 1px solid var(--glass-edge);
+    border-radius: 999px;
+    background: var(--field);
+    color: var(--muted);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 550;
+    cursor: pointer;
+    transition:
+      background 0.15s ease,
+      color 0.15s ease;
+  }
+  .group-pill-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .group-pill:hover:not(:disabled) {
+    color: var(--text-strong);
+  }
+  .group-pill.active {
+    background:
+      linear-gradient(180deg, var(--glass-spec), transparent 70%),
+      var(--mint-panel);
+    border-color: var(--line-strong);
+    color: var(--text-strong);
+    cursor: default;
+  }
+  .group-pill-add {
+    width: 34px;
+    padding: 0;
+    justify-content: center;
+  }
+  .group-pill-add .icon-svg {
+    width: 15px;
+    height: 15px;
+  }
+  .group-pill:disabled {
+    opacity: 0.55;
+  }
+  .group-pill.active:disabled {
+    opacity: 1;
+  }
+  .devices-lede {
+    margin: 10px 4px 12px;
+    color: var(--muted);
+    font-size: 12.5px;
+  }
+
+  .device-list {
+    display: flex;
+    flex-direction: column;
+    padding: 4px;
+    border: 1px solid var(--glass-edge);
+    border-radius: 18px;
+    background: linear-gradient(180deg, var(--glass-hi), var(--glass-lo));
+    box-shadow:
+      inset 0 1px 0 var(--glass-spec),
+      0 10px 30px -14px var(--glass-shadow);
+  }
+  .device-item {
+    position: relative;
+    flex-shrink: 0;
+    min-height: 52px;
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    padding: 8px 10px;
+    border: 0;
+    border-radius: 13px;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    text-align: left;
+    box-sizing: border-box;
+  }
+  .device-item + .device-item::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 49px;
+    right: 12px;
+    height: 1px;
+    background: var(--line-soft);
+  }
+  .device-request {
+    background: var(--mint-panel);
+  }
+  .device-request + .device-item::before {
+    opacity: 0;
+  }
+  :global(html[data-theme]) .card .device-list .device-avatar {
+    width: 30px;
+    height: 30px;
+    flex: none;
+    display: grid;
+    place-items: center;
+    border: 0;
+    border-radius: 50%;
+    background:
+      linear-gradient(180deg, var(--glass-spec), transparent 70%),
+      var(--field-strong);
+    box-shadow: inset 0 0 0 1px var(--glass-edge);
+    color: var(--text-strong);
+    font-size: 12px;
+    font-weight: 600;
+  }
+  :global(html[data-theme]) .card .device-list .device-item.self .device-avatar {
+    background:
+      linear-gradient(180deg, var(--glass-spec), transparent 70%),
+      var(--mint-panel);
+  }
+  :global(html[data-theme]) .card .device-list .device-avatar .icon-svg {
+    width: 15px;
+    height: 15px;
+  }
+  :global(html[data-theme]) .card .device-list .device-avatar.request {
+    background: transparent;
+    box-shadow: none;
+    color: var(--accent);
+  }
+  :global(html[data-theme]) .card .device-list .device-avatar.request .icon-svg {
+    width: 20px;
+    height: 20px;
+  }
+  :global(html[data-theme]) .card .device-list .device-avatar.add {
+    background: transparent;
+    box-shadow: inset 0 0 0 1px var(--line);
+    color: var(--muted);
+  }
+  .device-list .device-main {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  :global(html[data-theme]) .card .device-list .device-label {
+    overflow: hidden;
+    color: var(--text-strong);
+    font-size: 13.5px;
+    font-weight: 550;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  :global(html[data-theme]) .card .device-list .device-meta {
+    color: var(--muted-soft);
+    font-size: 11.5px;
+  }
+  .device-item-actions {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .device-add {
+    cursor: pointer;
+  }
+  :global(html[data-theme]) .card .device-add .device-label {
+    color: var(--muted);
+    font-weight: 500;
+  }
+  .device-add:hover:not(:disabled),
+  .device-add:focus-visible {
+    background: var(--field-strong);
+    outline: none;
+  }
+  :global(html[data-theme]) .card .device-add:hover:not(:disabled) .device-label {
+    color: var(--text-strong);
+  }
+  .device-empty {
+    justify-content: center;
+    color: var(--muted);
+    font-size: 12.5px;
+  }
+  .device-rename {
+    flex: 1 1 auto;
+    display: flex;
+    gap: 6px;
+    min-width: 0;
+  }
+  :global(html[data-theme]) .card .device-rename .settings-input {
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 34px;
+    padding: 0 11px;
+    border-radius: 10px;
+  }
+
+  .text-btn {
+    height: 30px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--muted);
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 550;
+    cursor: pointer;
+  }
+  .text-btn:hover:not(:disabled),
+  .text-btn:focus-visible {
+    background: var(--field-strong);
+    color: var(--text-strong);
+    outline: none;
+  }
+  .text-btn.danger {
+    color: var(--danger);
+  }
+  .text-btn.danger:hover:not(:disabled),
+  .text-btn.danger:focus-visible {
+    background: var(--danger-panel);
+    color: var(--danger);
+  }
+  .text-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+  .icon-ghost {
+    width: 30px;
+    height: 30px;
+    display: grid;
+    place-items: center;
+    padding: 0;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--muted-soft);
+    cursor: pointer;
+  }
+  .icon-ghost .icon-svg {
+    width: 14px;
+    height: 14px;
+  }
+  .icon-ghost:hover,
+  .icon-ghost:focus-visible {
+    background: var(--field-strong);
+    color: var(--text-strong);
+    outline: none;
+  }
+  :global(html[data-theme]) .card .send-btn.small {
+    min-width: 0;
+    height: 30px;
+    padding: 0 14px;
+    font-size: 12.5px;
+  }
+
+  .group-settings {
+    margin-top: 14px;
+    border-top: 1px solid var(--line-soft);
+  }
+  .group-settings summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 4px;
+    color: var(--muted);
+    font-size: 13px;
+    font-weight: 550;
+    cursor: pointer;
+    list-style: none;
+  }
+  .group-settings summary::-webkit-details-marker {
+    display: none;
+  }
+  .group-settings summary::after {
+    content: "";
+    width: 7px;
+    height: 7px;
+    margin-right: 6px;
+    border-right: 1.5px solid currentColor;
+    border-bottom: 1.5px solid currentColor;
+    transform: rotate(45deg) translateY(-2px);
+    transition: transform 0.18s ease;
+  }
+  .group-settings[open] summary::after {
+    transform: rotate(-135deg) translateY(-2px);
+  }
+  .group-settings summary:hover {
+    color: var(--text-strong);
+  }
+  .group-settings-body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 0 4px 8px;
+  }
+  .setting-line {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 10px 0;
+    border-top: 1px solid var(--line-soft);
+  }
+  .setting-line > div {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+  .setting-line strong {
+    color: var(--text-strong);
+    font-size: 13px;
+    font-weight: 550;
+  }
+  .setting-line span {
+    color: var(--muted-soft);
+    font-size: 11.5px;
+    line-height: 1.4;
+  }
+  .danger-line strong {
+    color: var(--danger);
+  }
+  .switch {
+    position: relative;
+    width: 36px;
+    height: 20px;
+    flex: none;
+    padding: 0;
+    border: 0;
+    border-radius: 999px;
+    background: var(--field-strong);
+    box-shadow: inset 0 0 0 1px var(--line);
+    cursor: pointer;
+  }
+  .switch::after {
+    content: "";
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: var(--muted);
+    transition: transform 0.18s ease;
+  }
+  .switch[aria-checked="true"] {
+    background: var(--accent);
+    box-shadow: none;
+  }
+  .switch[aria-checked="true"]::after {
+    background: var(--accent-text);
+    transform: translateX(16px);
+  }
+  .switch:disabled {
+    cursor: default;
+  }
+  .switch[aria-checked="false"]:disabled {
+    opacity: 0.45;
+  }
+
+  /* ---- Link code dialog ---- */
+  :global(html[data-theme]) .card .link-card {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    text-align: center;
+  }
+  :global(html[data-theme]) .card .link-card h3 {
+    margin: 0;
+    color: var(--text-strong);
+    font-size: 16px;
+    font-weight: 600;
+  }
+  .link-intro {
+    margin: 0;
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .link-code {
+    align-self: center;
+    margin: 6px 0 0;
+    padding: 12px 22px;
+    border: 1px solid var(--glass-edge);
+    border-radius: 16px;
+    background: linear-gradient(180deg, var(--glass-hi), var(--glass-lo));
+    box-shadow: inset 0 1px 0 var(--glass-spec);
+    color: var(--text-strong);
+    font-family: "Geist", system-ui, sans-serif;
+    font-size: 30px;
+    font-weight: 400;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.14em;
+    cursor: copy;
+    user-select: all;
+  }
+  .link-code:hover,
+  .link-code:focus-visible {
+    border-color: var(--line-strong);
+    outline: none;
+  }
+  .link-code.expired {
+    color: var(--muted-soft);
+    text-decoration: line-through;
+    cursor: default;
+  }
+  .link-meta {
+    margin: 0;
+    color: var(--muted-soft);
+    font-size: 12px;
+  }
+  .link-qr {
+    align-self: center;
+    width: 112px;
+    height: 112px;
+    border-radius: 10px;
+  }
+  :global(html[data-theme]) .card .link-card .pairing-approval-region {
+    text-align: left;
+  }
+  :global(html[data-theme]) .card .link-card .pairing-awaiting-request {
+    justify-content: center;
+  }
+  :global(html[data-theme]) .card .link-card .pairing-result-actions {
+    justify-content: center;
+  }
+  :global(html[data-theme]) .card .link-code-input,
+  :global(html[data-theme]) .card .join-input {
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+  :global(html[data-theme]) .card .join-input::placeholder,
+  :global(html[data-theme]) .card .link-code-input::placeholder {
+    letter-spacing: 0.08em;
+  }
+  :global(html[data-theme]) .card .link-card .pairing-result-actions {
+    display: flex;
+    gap: 8px;
   }
 </style>

@@ -11,15 +11,15 @@
 //!   reassemble manifests + chunks, verify, decrypt, then emit a Tauri event
 //!   the frontend listens to.
 
+mod group_keys;
 pub mod pairing_commands;
 pub mod sync_groups;
 
 pub use pairing_commands::{
-    approve_join_request, create_temporary_pairing_code, join_room, join_sync_group,
-    load_invitations_from_keychain, new_pairing_code, pending_join_requests, reject_join_request,
-    revoke_pairing_code, revoke_permanent_pairing_code, rotate_pairing_code,
+    approve_join_request, cancel_link_code, create_link_code, join_room, join_sync_group,
+    load_invitations_from_keychain, pending_join_requests, reject_join_request,
 };
-use pairing_commands::{issue_pairing_code, persist_invitations};
+use pairing_commands::{persist_invitations, start_link_code};
 use sync_groups::{
     activate_sync_group, add_sync_group_config, broadcast_roster, current_sync_group_id,
     decode_persisted_roster_entries, detected_device_label, ensure_active_sync_group,
@@ -324,7 +324,7 @@ fn now_unix() -> u64 {
 }
 
 fn pairing_bootstrap_info(invite_id: &str, kind: &str) -> Vec<u8> {
-    format!("Fwoosh pairing v2\0{kind}\0{invite_id}").into_bytes()
+    format!("Fwoosh pairing v3\0{kind}\0{invite_id}").into_bytes()
 }
 
 fn default_file_transfer_timeout_minutes() -> u64 {
@@ -360,6 +360,7 @@ pub async fn send_clip(
     let epoch = verified.epoch();
     let topic = verified.topic().to_string();
     drop(guard);
+    let psk = group_keys::clip_psk(state.inner(), &topic).await?;
 
     if text.len() > crypto::MAX_TEXT_BYTES {
         return Err(format!(
@@ -383,6 +384,7 @@ pub async fn send_clip(
         epoch,
         policy,
         now,
+        &psk,
     )
     .map_err(|e| e.to_string())?;
 
@@ -464,11 +466,9 @@ pub fn dismiss_main_window(app: tauri::AppHandle) -> Result<(), String> {
             .get_webview_window("main")
             .ok_or_else(|| "main window not found".to_string())?;
 
-        #[cfg(target_os = "macos")]
+        // Minimize rather than hide so the app keeps its Dock/taskbar button.
+        // A hidden window drops out of the Windows and Linux taskbars.
         return win.minimize().map_err(|e| e.to_string());
-
-        #[cfg(not(target_os = "macos"))]
-        return win.hide().map_err(|e| e.to_string());
     }
 
     #[cfg(mobile)]

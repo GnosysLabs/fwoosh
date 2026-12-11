@@ -1225,6 +1225,7 @@ async fn publish_file_signal_with_options(
         FILE_SIGNAL_PREFIX,
         base64::engine::general_purpose::STANDARD.encode(bytes)
     );
+    let psk = group_keys::clip_psk(state, topic).await?;
     let sealed = crypto::seal_clip(
         &state.device,
         &[crypto::Recipient {
@@ -1236,6 +1237,7 @@ async fn publish_file_signal_with_options(
         epoch,
         StorePolicy::Private,
         now_unix(),
+        &psk,
     )
     .map_err(|e| e.to_string())?;
     let base = state.ntfy_base.lock().await.clone();

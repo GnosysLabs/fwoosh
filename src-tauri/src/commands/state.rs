@@ -33,6 +33,10 @@ pub struct AppState {
     /// Per-topic rate limiter for outbound roster chain catch-up broadcasts:
     /// stores `(lowest_requested_epoch_served, when)`.
     pub last_roster_sync_broadcast: Mutex<HashMap<String, (u64, std::time::Instant)>>,
+    /// Per-topic rate limiter for outbound `TopicKeyRequest` messages.
+    pub last_topic_key_request: Mutex<HashMap<String, std::time::Instant>>,
+    /// Admin side: per-requester rate limiter for `TopicKey` replies.
+    pub last_topic_key_reply: Mutex<HashMap<[u8; 32], std::time::Instant>>,
     /// Records `(topic, epoch, sent_at)` of the most recent outbound clip so we
     /// can alert the user if a peer immediately pushes a newer roster epoch.
     pub last_outbound_epoch: Mutex<Option<(String, u64, std::time::Instant)>>,
@@ -42,6 +46,8 @@ pub struct AppState {
     pub pending_joins: Mutex<HashMap<String, PendingJoinRecord>>,
     /// Joiner-side trust anchor while waiting for the admin's encrypted grant.
     pub pending_network_join: Mutex<Option<PendingNetworkJoin>>,
+    /// The link code this device is currently showing, if any.
+    pub link_host: Mutex<Option<LinkHost>>,
     /// Invitation and pending-join subscribers run alongside the room subscriber.
     pub auxiliary_subscriber_shutdowns: Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
     /// Path to the persisted roster file (set at startup).
@@ -120,10 +126,13 @@ impl AppState {
             relay_status: Mutex::new(RelayStatusDto::default()),
             last_roster_sync_request: Mutex::new(HashMap::new()),
             last_roster_sync_broadcast: Mutex::new(HashMap::new()),
+            last_topic_key_request: Mutex::new(HashMap::new()),
+            last_topic_key_reply: Mutex::new(HashMap::new()),
             last_outbound_epoch: Mutex::new(None),
             invitations: Mutex::new(HashMap::new()),
             pending_joins: Mutex::new(HashMap::new()),
             pending_network_join: Mutex::new(None),
+            link_host: Mutex::new(None),
             auxiliary_subscriber_shutdowns: Mutex::new(HashMap::new()),
             roster_path: Mutex::new(None),
             groups_dir: Mutex::new(None),
@@ -188,13 +197,20 @@ pub struct NetworkSettingsDto {
     pub transfer_timeout_minutes: u64,
 }
 
+/// A one-time link code shown on a device that's already in the group.
 #[derive(Serialize)]
 pub struct PairingCodeDto {
-    pub uri: String,
+    /// Display form, e.g. `7KQ4-M9XT`.
+    pub code: String,
     pub invite_id: String,
     pub network_id: String,
-    pub expires_at: Option<u64>,
-    pub is_permanent: bool,
+    pub expires_at: u64,
+}
+
+/// Handle for the background task answering a shown link code.
+pub struct LinkHost {
+    pub invite_id: String,
+    pub stop: tokio::sync::oneshot::Sender<()>,
 }
 
 #[derive(Clone)]
@@ -216,6 +232,8 @@ pub struct PendingNetworkJoin {
     pub rendezvous_topic: String,
     pub admin_pub: crypto::Ed25519PubKey,
     pub requested_at: u64,
+    /// HPKE PSK for the grant, derived from the invitation secret.
+    pub bootstrap_psk: [u8; 32],
 }
 
 #[derive(Clone, Serialize)]
@@ -246,6 +264,16 @@ pub struct PairingRosterPayload {
     pub(crate) network_id: String,
     pub(crate) network_name: String,
     pub(crate) roster_chain: Vec<roster::RosterEntry>,
+    pub(crate) keys: GroupKeyGrant,
+}
+
+/// The post-quantum keys a device receives when it joins (see `crate::pq`).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct GroupKeyGrant {
+    /// Key shared by this device and the group admin.
+    pub(crate) pairwise: [u8; 32],
+    /// Secret for the roster's current topic.
+    pub(crate) topic_secret: [u8; 32],
 }
 
 pub enum TransferRecord {
@@ -440,6 +468,25 @@ pub enum WireMessage {
     ClipAttachment(crypto::Manifest),
     /// Tag 8: signed request from an active member for missing roster epochs.
     RosterSyncRequest(RosterSyncRequestMessage),
+    /// Tag 9: a topic's post-quantum secret, wrapped per device by the admin.
+    TopicKey(TopicKeyMessage),
+    /// Tag 10: signed request from an active member for the topic's secret.
+    TopicKeyRequest(TopicKeyRequestMessage),
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+pub struct TopicKeyMessage {
+    /// The relay topic the wrapped secret belongs to.
+    pub topic: String,
+    pub wraps: Vec<crate::pq::RekeyWrap>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+pub struct TopicKeyRequestMessage {
+    pub requester_id: crypto::Ed25519PubKey,
+    pub room_id: String,
+    pub ts: u64,
+    pub signature: Vec<u8>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone)]

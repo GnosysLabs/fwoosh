@@ -13,7 +13,10 @@
 //! unlikely (2^96 birthday bound).
 
 use crate::crypto::Ed25519PubKey;
-use chacha20poly1305::{aead::Aead, KeyInit, XChaCha20Poly1305, XNonce};
+use chacha20poly1305::{
+    aead::{Aead, Payload},
+    KeyInit, XChaCha20Poly1305, XNonce,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 use std::sync::Mutex;
@@ -22,6 +25,29 @@ use std::sync::Mutex;
 const MAX_HISTORY: i64 = 500;
 /// Max successfully-opened relay message IDs retained for replay rejection.
 const MAX_SEEN_MESSAGES: i64 = 4096;
+/// Topic secrets kept per group (newest first).
+const MAX_TOPIC_SECRETS_PER_GROUP: i64 = 4;
+
+/// Which post-quantum group secret a row holds (see `pq.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupSecretKind {
+    /// Admin only: the group master every other secret derives from.
+    Master,
+    /// Member only: the key this device shares with the group admin.
+    Pairwise,
+    /// Member only: the secret for one relay topic.
+    Topic,
+}
+
+impl GroupSecretKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Master => "master",
+            Self::Pairwise => "pairwise",
+            Self::Topic => "topic",
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -87,7 +113,16 @@ impl HistoryStore {
                 ts          INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_seen_messages_ts
-                ON seen_messages(ts DESC);",
+                ON seen_messages(ts DESC);
+
+            CREATE TABLE IF NOT EXISTS group_secrets (
+                group_id    TEXT NOT NULL,
+                kind        TEXT NOT NULL,
+                label       TEXT NOT NULL,
+                nonce       BLOB NOT NULL,
+                ciphertext  BLOB NOT NULL,
+                PRIMARY KEY (group_id, kind, label)
+            );",
         )?;
         Self::ensure_clip_msg_id_column(&conn)?;
         Self::ensure_clip_group_id_column(&conn)?;
@@ -287,6 +322,117 @@ impl HistoryStore {
         Ok(conn.execute("DELETE FROM clips WHERE group_id = ?1", params![group_id])?)
     }
 
+    // -----------------------------------------------------------------
+    //  Post-quantum group secrets (see `pq.rs`). Each is 32 bytes,
+    //  encrypted under the DB key with its row identity as AAD so a row
+    //  can't be moved to another group, kind or topic.
+    // -----------------------------------------------------------------
+
+    fn group_secret_aad(group_id: &str, kind: GroupSecretKind, label: &str) -> Vec<u8> {
+        let mut aad = b"Fwoosh group secret v1\0".to_vec();
+        for part in [group_id, kind.as_str(), label] {
+            aad.extend_from_slice(&(part.len() as u64).to_le_bytes());
+            aad.extend_from_slice(part.as_bytes());
+        }
+        aad
+    }
+
+    /// Store (or replace) one secret. `label` is the topic for topic
+    /// secrets and empty otherwise.
+    pub fn put_group_secret(
+        &self,
+        group_id: &str,
+        kind: GroupSecretKind,
+        label: &str,
+        secret: &[u8; 32],
+    ) -> Result<(), StoreError> {
+        let mut nonce = [0u8; 24];
+        rand::RngCore::fill_bytes(&mut rand::rng(), &mut nonce);
+        let aad = Self::group_secret_aad(group_id, kind, label);
+        let ct = self
+            .cipher
+            .encrypt(
+                &XNonce::from(nonce),
+                Payload {
+                    msg: secret,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| StoreError::Encrypt)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO group_secrets (group_id, kind, label, nonce, ciphertext)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![group_id, kind.as_str(), label, &nonce[..], &ct[..]],
+        )?;
+        Ok(())
+    }
+
+    pub fn group_secret(
+        &self,
+        group_id: &str,
+        kind: GroupSecretKind,
+        label: &str,
+    ) -> Result<Option<[u8; 32]>, StoreError> {
+        let row: Option<(Vec<u8>, Vec<u8>)> = {
+            let conn = self.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT nonce, ciphertext FROM group_secrets
+                 WHERE group_id = ?1 AND kind = ?2 AND label = ?3",
+                params![group_id, kind.as_str(), label],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+        };
+        let Some((nonce, ct)) = row else {
+            return Ok(None);
+        };
+        let nonce: [u8; 24] = nonce
+            .try_into()
+            .map_err(|_| StoreError::BadRow("group secret nonce length"))?;
+        let aad = Self::group_secret_aad(group_id, kind, label);
+        let secret = self
+            .cipher
+            .decrypt(
+                &XNonce::from(nonce),
+                Payload {
+                    msg: &ct,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| StoreError::Decrypt)?;
+        secret
+            .try_into()
+            .map(Some)
+            .map_err(|_| StoreError::BadRow("group secret length"))
+    }
+
+    /// Drop all but the newest few topic secrets for a group. `keep` (the
+    /// group's current topic) is never dropped, so replayed key deliveries
+    /// for old topics can't push the live secret out.
+    pub fn prune_topic_secrets(&self, group_id: &str, keep: &str) -> Result<(), StoreError> {
+        let kind = GroupSecretKind::Topic.as_str();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM group_secrets
+             WHERE group_id = ?1 AND kind = ?2 AND label != ?3 AND rowid NOT IN (
+                SELECT rowid FROM group_secrets
+                WHERE group_id = ?1 AND kind = ?2 AND label != ?3
+                ORDER BY rowid DESC LIMIT ?4
+             )",
+            params![group_id, kind, keep, MAX_TOPIC_SECRETS_PER_GROUP - 1],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_group_secrets(&self, group_id: &str) -> Result<usize, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute(
+            "DELETE FROM group_secrets WHERE group_id = ?1",
+            params![group_id],
+        )?)
+    }
+
     /// Return the relay message id for a local history row, if it has one.
     pub fn msg_id_for_clip(&self, id: i64) -> Result<Option<[u8; 16]>, StoreError> {
         let conn = self.conn.lock().unwrap();
@@ -403,6 +549,113 @@ mod tests {
             *b = i as u8;
         }
         k
+    }
+
+    #[test]
+    fn group_secrets_roundtrip_and_are_scoped() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("h.db");
+        let store = HistoryStore::open(&path, &test_key()).unwrap();
+        let master = [1u8; 32];
+        let topic_secret = [2u8; 32];
+        store
+            .put_group_secret("home", GroupSecretKind::Master, "", &master)
+            .unwrap();
+        store
+            .put_group_secret("home", GroupSecretKind::Topic, "t1", &topic_secret)
+            .unwrap();
+
+        assert_eq!(
+            store
+                .group_secret("home", GroupSecretKind::Master, "")
+                .unwrap(),
+            Some(master)
+        );
+        assert_eq!(
+            store
+                .group_secret("home", GroupSecretKind::Topic, "t1")
+                .unwrap(),
+            Some(topic_secret)
+        );
+        for (group, kind, label) in [
+            ("work", GroupSecretKind::Master, ""),
+            ("home", GroupSecretKind::Pairwise, ""),
+            ("home", GroupSecretKind::Topic, "t2"),
+        ] {
+            assert_eq!(store.group_secret(group, kind, label).unwrap(), None);
+        }
+
+        // Stored encrypted, and survives reopening with the same key.
+        drop(store);
+        let raw = std::fs::read(&path).unwrap();
+        assert!(!raw.windows(32).any(|w| w == master || w == topic_secret));
+        let store = HistoryStore::open(&path, &test_key()).unwrap();
+        assert_eq!(
+            store
+                .group_secret("home", GroupSecretKind::Master, "")
+                .unwrap(),
+            Some(master)
+        );
+
+        assert_eq!(store.delete_group_secrets("home").unwrap(), 2);
+        assert_eq!(
+            store
+                .group_secret("home", GroupSecretKind::Master, "")
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn group_secret_rows_cannot_be_moved_between_identities() {
+        let dir = tempdir().unwrap();
+        let store = HistoryStore::open(&dir.path().join("h.db"), &test_key()).unwrap();
+        store
+            .put_group_secret("home", GroupSecretKind::Topic, "old", &[9u8; 32])
+            .unwrap();
+        // Someone with write access to the DB file relabels the row.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE group_secrets SET label = 'new'", [])
+            .unwrap();
+        assert!(matches!(
+            store.group_secret("home", GroupSecretKind::Topic, "new"),
+            Err(StoreError::Decrypt)
+        ));
+    }
+
+    #[test]
+    fn pruning_topic_secrets_never_drops_the_current_topic() {
+        let dir = tempdir().unwrap();
+        let store = HistoryStore::open(&dir.path().join("h.db"), &test_key()).unwrap();
+        let put = |topic: &str| {
+            store
+                .put_group_secret("home", GroupSecretKind::Topic, topic, &[7u8; 32])
+                .unwrap();
+        };
+        let has = |topic: &str| {
+            store
+                .group_secret("home", GroupSecretKind::Topic, topic)
+                .unwrap()
+                .is_some()
+        };
+        store
+            .put_group_secret("home", GroupSecretKind::Pairwise, "", &[8u8; 32])
+            .unwrap();
+        put("current");
+        for topic in ["a", "b", "c", "d", "e"] {
+            put(topic);
+            store.prune_topic_secrets("home", "current").unwrap();
+        }
+        assert!(has("current"));
+        assert!(!has("a") && !has("b"));
+        assert!(has("c") && has("d") && has("e"));
+        assert!(store
+            .group_secret("home", GroupSecretKind::Pairwise, "")
+            .unwrap()
+            .is_some());
     }
 
     #[test]
