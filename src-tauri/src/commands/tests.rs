@@ -343,15 +343,21 @@ fn group_admin_cannot_leave_members_orphaned() {
         .unwrap();
 
     assert!(
-        sync_groups::ensure_group_can_be_left_locally(&admin.signing_pub, Some(&verified))
+        sync_groups::ensure_group_can_be_left_locally(&admin.signing_pub, Some(&verified), false)
             .unwrap_err()
             .contains("cannot leave while other devices remain")
     );
     assert!(
-        sync_groups::ensure_group_can_be_left_locally(&member.signing_pub, Some(&verified)).is_ok()
+        sync_groups::ensure_group_can_be_left_locally(&member.signing_pub, Some(&verified), false)
+            .is_ok()
+    );
+    // A group from before post-quantum keys can always be deleted locally.
+    assert!(
+        sync_groups::ensure_group_can_be_left_locally(&admin.signing_pub, Some(&verified), true)
+            .is_ok()
     );
     assert!(
-        sync_groups::ensure_group_can_be_left_locally(&admin.signing_pub, None)
+        sync_groups::ensure_group_can_be_left_locally(&admin.signing_pub, None, false)
             .unwrap_err()
             .contains("verified membership could not be loaded")
     );

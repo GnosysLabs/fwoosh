@@ -93,6 +93,16 @@ pub(super) fn topic_secret(
     })
 }
 
+/// Whether this group was set up before post-quantum keys existed, so it can
+/// never sync on this build. Storage errors count as "no".
+pub(super) fn group_predates_pq(
+    state: &AppState,
+    group_id: &str,
+    verified: &VerifiedRoster,
+) -> bool {
+    topic_secret(state, group_id, verified, verified.topic()) == Err(TopicKeyError::GroupPredatesPq)
+}
+
 /// The HPKE PSK for sealing or opening clips on `topic` in the active group.
 /// If the secret hasn't arrived yet, asks the admin for it and fails closed.
 pub(super) async fn clip_psk(state: &Arc<AppState>, topic: &str) -> Result<[u8; 32], String> {

@@ -54,6 +54,7 @@
   let joinUri = $state("");
   let showPairing = $state(false);
   let inRoom = $state(false);
+  let groupPredatesPq = $state(false);
   let networkName = $state("Personal");
   let toast = $state<ToastInfo | null>(null);
   let privateSend = $state(false);
@@ -151,6 +152,9 @@
   let activeSyncGroup = $derived(syncGroups.find((group) => group.active) ?? null);
   let otherGroupDeviceCount = $derived(
     Math.max(peerDevices.length, Math.max(0, (activeSyncGroup?.member_count ?? 0) - 1))
+  );
+  let mustRemoveOthersFirst = $derived(
+    isGroupAdmin && otherGroupDeviceCount > 0 && !groupPredatesPq
   );
   let transferList = $derived(
     Object.values(transfers).sort((a, b) => (b.started_at ?? 0) - (a.started_at ?? 0))
@@ -1345,8 +1349,10 @@
         topic: string;
         network_id: string | null;
         network_name: string;
+        predates_pq: boolean;
       }>("room_state");
       inRoom = rs.in_room;
+      groupPredatesPq = rs.predates_pq;
       networkName = rs.network_name || "Personal";
       devices = inRoom ? await invoke<DeviceDto[]>("roster_devices") : [];
     } catch {
@@ -1466,7 +1472,7 @@
 
   async function removeActiveSyncGroup() {
     if (!activeSyncGroup || groupTransitionBusy) return;
-    if (isGroupAdmin && otherGroupDeviceCount > 0) {
+    if (mustRemoveOthersFirst) {
       showStatus("err", "Remove the other devices before deleting this group here");
       return;
     }
@@ -2569,7 +2575,9 @@
                 <div>
                   <strong>{isGroupAdmin ? "Delete group" : "Leave group"}</strong>
                   <span>
-                    {isGroupAdmin && otherGroupDeviceCount > 0
+                    {groupPredatesPq
+                      ? "This group was set up before quantum-safe encryption and can no longer sync. Deleting it here only removes it from this device."
+                      : mustRemoveOthersFirst
                       ? `Remove the other ${otherGroupDeviceCount === 1 ? "device" : `${otherGroupDeviceCount} devices`} first so they aren’t left without an admin.`
                       : isGroupAdmin
                         ? "Removes this group from this device."
@@ -2579,7 +2587,7 @@
                 <button
                   class="text-btn danger"
                   onclick={removeActiveSyncGroup}
-                  disabled={groupTransitionBusy || (isGroupAdmin && otherGroupDeviceCount > 0)}
+                  disabled={groupTransitionBusy || mustRemoveOthersFirst}
                 >
                   {removingSyncGroup ? "Removing…" : isGroupAdmin ? "Delete" : "Leave"}
                 </button>

@@ -222,6 +222,8 @@ pub struct RoomState {
     pub topic: String,
     pub network_id: Option<String>,
     pub network_name: String,
+    /// The group has no post-quantum keys, so it can only be deleted.
+    pub predates_pq: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -586,6 +588,9 @@ pub async fn room_state(state: State<'_, Arc<AppState>>) -> Result<RoomState, St
             in_room: true,
             member_count: v.entry.devices.len(),
             topic: v.topic().to_string(),
+            predates_pq: active_id
+                .as_deref()
+                .is_some_and(|id| group_keys::group_predates_pq(state.inner(), id, v)),
             network_id: active_id,
             network_name: active_name,
         }),
@@ -595,6 +600,7 @@ pub async fn room_state(state: State<'_, Arc<AppState>>) -> Result<RoomState, St
             topic: String::new(),
             network_id: None,
             network_name: active_name,
+            predates_pq: false,
         }),
     }
 }
@@ -959,12 +965,18 @@ pub(super) async fn remove_sync_group_from_device(
 pub(super) fn ensure_group_can_be_left_locally(
     device_id: &crypto::Ed25519PubKey,
     verified: Option<&VerifiedRoster>,
+    predates_pq: bool,
 ) -> Result<(), String> {
     let verified = verified.ok_or_else(|| {
         "This group's verified membership could not be loaded, so Fwoosh cannot safely determine whether leaving would orphan other devices."
             .to_string()
     })?;
-    if verified.entry.admin_id == *device_id && verified.entry.devices.len() > 1 {
+    // A group from before post-quantum keys cannot sync or remove devices on
+    // this build, so there is nobody left to orphan: let the admin delete it.
+    if !predates_pq
+        && verified.entry.admin_id == *device_id
+        && verified.entry.devices.len() > 1
+    {
         return Err(
             "A group admin cannot leave while other devices remain. Remove the other devices before leaving this group."
                 .to_string(),
@@ -992,7 +1004,10 @@ pub async fn leave_room(
         ensure_expected_active_group(&settings, group_id, "leaving the group")?;
     }
     let verified = state.roster.lock().await.clone();
-    ensure_group_can_be_left_locally(&state.device.signing_pub, verified.as_ref())?;
+    let predates_pq = verified
+        .as_ref()
+        .is_some_and(|v| group_keys::group_predates_pq(state.inner(), &active_id, v));
+    ensure_group_can_be_left_locally(&state.device.signing_pub, verified.as_ref(), predates_pq)?;
     remove_sync_group_from_device(state.inner(), &app, &active_id, None).await
 }
 
