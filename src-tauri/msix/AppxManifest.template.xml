@@ -14,7 +14,7 @@
   <Properties>
     <DisplayName>Fwoosh</DisplayName>
     <PublisherDisplayName>Fwoosh</PublisherDisplayName>
-    <Description>End-to-end encrypted clipboard sync and peer-to-peer file sharing.</Description>
+    <Description>Quantum-safe end-to-end encrypted clipboard sync and peer-to-peer file sharing.</Description>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
   <Resources>
@@ -41,7 +41,7 @@
       <uap:VisualElements
         AppListEntry="default"
         DisplayName="Fwoosh"
-        Description="End-to-end encrypted clipboard sync and peer-to-peer file sharing."
+        Description="Quantum-safe end-to-end encrypted clipboard sync and peer-to-peer file sharing."
         BackgroundColor="transparent"
         Square150x150Logo="Assets\Square150x150Logo.png"
         Square44x44Logo="Assets\Square44x44Logo.png" />
