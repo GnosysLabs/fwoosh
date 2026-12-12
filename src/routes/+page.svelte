@@ -18,7 +18,7 @@
   import termsOfUseMarkdown from "../../docs/terms-of-use.md?raw";
   import { APP_VERSION } from "$lib/version";
 
-  type Theme = "hacker" | "light" | "onyx" | "melanzana";
+  type Theme = "aurora" | "light" | "onyx" | "melanzana";
   type LegalDocument = "terms" | "privacy";
 
   const legalDocuments = {
@@ -69,7 +69,7 @@
   // search in History doesn't filter it.
   let feedClips = $state<ClipDto[]>([]);
   let devices = $state<DeviceDto[]>([]);
-  let theme = $state<Theme>("hacker");
+  let theme = $state<Theme>("aurora");
   let settingsOpen = $state(false);
   let legalDocument = $state<LegalDocument | null>(null);
   let syncGroups = $state<SyncGroupDto[]>([]);
@@ -376,17 +376,15 @@
     window.addEventListener("focus", refreshOnWake);
 
     const savedTheme = localStorage.getItem("fwoosh-theme");
-    const preferredTheme =
-      savedTheme === "dark"
-        ? "hacker"
-        : savedTheme === "light" ||
-            savedTheme === "hacker" ||
-            savedTheme === "onyx" ||
-            savedTheme === "melanzana"
+    // "dark" and "hacker" (shown as Halfshell) are older names for Aurora.
+    const preferredTheme: Theme =
+      savedTheme === "dark" || savedTheme === "hacker" || savedTheme === "aurora"
+        ? "aurora"
+        : savedTheme === "light" || savedTheme === "onyx" || savedTheme === "melanzana"
           ? savedTheme
-        : window.matchMedia?.("(prefers-color-scheme: light)").matches
-          ? "light"
-          : "hacker";
+          : window.matchMedia?.("(prefers-color-scheme: light)").matches
+            ? "light"
+            : "aurora";
     setTheme(preferredTheme);
 
     (async () => {
@@ -2025,10 +2023,10 @@
             <div class="settings-title">Theme</div>
             <div class="scheme-toggle" role="radiogroup" aria-label="Theme">
               <button
-                class:active={theme === "hacker"}
+                class:active={theme === "aurora"}
                 role="radio"
-                aria-checked={theme === "hacker"}
-                onclick={() => setTheme("hacker")}>Halfshell</button
+                aria-checked={theme === "aurora"}
+                onclick={() => setTheme("aurora")}>Aurora</button
               >
               <button
                 class:active={theme === "light"}
@@ -5192,7 +5190,6 @@
   :global(html[data-theme="onyx"]) .scheme-toggle button,
   :global(html[data-theme="onyx"]) .mini-action,
   :global(html[data-theme="onyx"]) .ghost,
-  :global(html[data-theme="onyx"]) .send-btn,
   :global(html[data-theme="onyx"]) .pair-btn,
   :global(html[data-theme="onyx"]) .icon-btn,
   :global(html[data-theme="onyx"]) .tab.active,
@@ -5214,7 +5211,6 @@
   :global(html[data-theme="onyx"]) .scheme-toggle button.active,
   :global(html[data-theme="onyx"]) .mini-action:hover:not(:disabled),
   :global(html[data-theme="onyx"]) .ghost:hover,
-  :global(html[data-theme="onyx"]) .send-btn:hover:not(:disabled),
   :global(html[data-theme="onyx"]) .pair-btn:hover,
   :global(html[data-theme="onyx"]) .icon-btn:hover,
   :global(html[data-theme="onyx"]) .icon-btn:focus-visible,
@@ -5234,13 +5230,8 @@
     border-color: rgba(255, 255, 255, 0.44);
     color: #ffffff;
   }
-  :global(html[data-theme="onyx"]) .send-btn,
   :global(html[data-theme="onyx"]) .toast {
     color: #ffffff;
-  }
-  :global(html[data-theme="onyx"]) .send-btn {
-    border: 1px solid rgba(255, 255, 255, 0.34);
-    text-shadow: 0 0 14px rgba(255, 255, 255, 0.32);
   }
   :global(html[data-theme="onyx"]) .toast {
     background:
@@ -7686,11 +7677,12 @@
     background: linear-gradient(180deg, var(--glass-sheen) 0%, transparent 22%);
   }
 
-  /* Dark (default) — cool ink glass lit by teal, lime and indigo. */
-  :global(html[data-theme="hacker"]) .card {
+  /* Aurora (default) — cool ink glass lit by teal, lime and indigo. The glow
+     stays off the top-left corner so the blue-violet logo sits on dark ink. */
+  :global(html[data-theme="aurora"]) .card {
     --glass-base: #070b10;
-    --aurora-a: radial-gradient(120% 70% at 8% -6%, rgba(45, 212, 191, 0.34), transparent 58%);
-    --aurora-b: radial-gradient(70% 55% at 100% 8%, rgba(190, 255, 40, 0.2), transparent 62%);
+    --aurora-a: radial-gradient(85% 60% at 74% -12%, rgba(45, 212, 191, 0.3), transparent 60%);
+    --aurora-b: radial-gradient(60% 50% at 108% 34%, rgba(190, 255, 40, 0.16), transparent 62%);
     --aurora-c: radial-gradient(90% 60% at 24% 108%, rgba(99, 88, 246, 0.42), transparent 64%);
     --aurora-d: radial-gradient(60% 50% at 104% 86%, rgba(56, 189, 248, 0.2), transparent 60%);
     --glass-hi: rgba(255, 255, 255, 0.085);
@@ -7745,14 +7737,14 @@
     --line-strong: rgba(0, 150, 160, 0.45);
     --text: #1a2e3a;
     --text-strong: #0b1d27;
-    --muted: rgba(26, 46, 58, 0.62);
-    --muted-soft: rgba(26, 46, 58, 0.42);
+    --muted: rgba(26, 46, 58, 0.8);
+    --muted-soft: rgba(26, 46, 58, 0.58);
     --accent: #00a9b4;
     --accent-hover: #14bfc9;
     --accent-text: #032326;
     --mint: #008f99;
     --mint-panel: rgba(0, 169, 180, 0.12);
-    --danger: #c0392b;
+    --danger: #a8231a;
     --danger-panel: rgba(255, 220, 220, 0.6);
     --danger-line: rgba(192, 57, 43, 0.3);
     --focus: rgba(0, 169, 180, 0.2);
@@ -8051,6 +8043,14 @@
       inset 0 -1px 0 rgba(0, 0, 0, 0.12),
       0 10px 28px -8px color-mix(in srgb, var(--accent) 60%, transparent);
   }
+  /* Pin the label colour in every interactive state. The accent fill is light
+     in several themes, so any inherited "light text on hover" rule would make
+     the label vanish (Onyx's Save/Send did exactly that). */
+  :global(html[data-theme]) .card .send-btn:is(:hover, :active, :focus-visible),
+  :global(html[data-theme]) .card .send-btn:is(:hover, :active, :focus-visible) * {
+    color: var(--accent-text);
+    -webkit-text-fill-color: currentColor;
+  }
   :global(html[data-theme]) .card .send-btn:hover:not(:disabled) {
     background:
       linear-gradient(180deg, rgba(255, 255, 255, 0.5), rgba(255, 255, 255, 0) 55%),
@@ -8062,7 +8062,8 @@
       0 14px 34px -8px color-mix(in srgb, var(--accent) 75%, transparent);
   }
   :global(html[data-theme]) .card .send-btn:disabled {
-    opacity: 0.5;
+    opacity: 0.62;
+    filter: saturate(0.55);
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.4);
   }
   :global(html[data-theme]) .card .toast {
@@ -8570,12 +8571,12 @@
   :global(html[data-theme="light"]) .header-brand-mark {
     opacity: 0.3;
   }
-  /* Halfshell only: a single black shadow under the arrows. */
-  :global(html[data-theme="hacker"]) .header-brand-mark {
+  /* Aurora only: the arrows sit on a dark patch, lit and shadowed so they read. */
+  :global(html[data-theme="aurora"]) .header-brand-mark {
     /* Dim the arrows with brightness rather than alpha, so the shadow keeps
        full strength instead of fading along with them. */
-    opacity: 1;
-    filter: brightness(0.35) drop-shadow(0 3px 4px rgba(0, 0, 0, 0.5));
+    opacity: 0.72;
+    filter: saturate(1.15) drop-shadow(0 3px 6px rgba(0, 0, 0, 0.6));
   }
 
   /* Make room for the wordmark between the tabs and the window buttons. */
@@ -9170,7 +9171,7 @@
     border: 0;
     border-radius: 999px;
     background: transparent;
-    color: var(--muted-soft);
+    color: var(--muted);
     cursor: pointer;
   }
   .icon-ghost .icon-svg {
