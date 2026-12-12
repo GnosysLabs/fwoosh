@@ -115,9 +115,17 @@ try {
   Compress-Archive -Path (Join-Path $uploadRoot "*") -DestinationPath $uploadZip -Force
   Move-Item -LiteralPath $uploadZip -Destination $uploadPath -Force
 
-  Get-FileHash -Algorithm SHA256 $msixPath, $uploadPath |
-    ForEach-Object { "$($_.Hash.ToLowerInvariant()) *$([System.IO.Path]::GetFileName($_.Path))" } |
-    Set-Content -Path (Join-Path $artifactRoot "fwoosh-msix.sha256") -Encoding ascii
+  # Use .NET directly: Get-FileHash is missing when Windows PowerShell is
+  # launched from PowerShell 7 with its module path inherited.
+  $sha256 = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    @($msixPath, $uploadPath) | ForEach-Object {
+      $stream = [System.IO.File]::OpenRead($_)
+      try { $hash = [System.BitConverter]::ToString($sha256.ComputeHash($stream)).Replace("-", "").ToLowerInvariant() }
+      finally { $stream.Dispose() }
+      "$hash *$([System.IO.Path]::GetFileName($_))"
+    } | Set-Content -Path (Join-Path $artifactRoot "fwoosh-msix.sha256") -Encoding ascii
+  } finally { $sha256.Dispose() }
 
   Write-Host "Created $msixPath"
   Write-Host "Created $uploadPath"
