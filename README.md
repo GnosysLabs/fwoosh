@@ -1,9 +1,10 @@
 # Fwoosh
 
-A free, open-source, **end-to-end-encrypted clipboard sync and P2P file
-sharing** app for Windows, macOS, Android, and iOS (Linux planned). Pop a small text box
-out of the tray/dock with `Ctrl/Cmd+Shift+V`, paste, and it becomes available
-on all your paired devices, instantly, using the free public
+A free, open-source **clipboard sync and P2P file sharing** app with
+**quantum-safe end-to-end encryption**, for Windows, macOS, Android, and iOS
+(Linux planned). Pop a small text box out of the tray/dock with
+`Ctrl+Shift+V` (Control on a Mac too), paste, and it becomes available on all
+your paired devices, instantly, using the free public
 [ntfy.sh](https://ntfy.sh) relay. **No servers to set up.**
 
 - **Transport:** the public [ntfy.sh](https://ntfy.sh) relay by default
@@ -26,7 +27,8 @@ on all your paired devices, instantly, using the free public
 
 Current release: **v0.2.0**.
 
-- **Windows:** get Fwoosh from the Microsoft Store.
+- **Windows:** get Fwoosh from the
+  [Microsoft Store](https://apps.microsoft.com/detail/9P2QBRGPH1PF).
 - **macOS (Apple Silicon):** download the signed and notarized `.dmg` from
   [GitHub Releases](https://github.com/GnosysLabs/fwoosh/releases/tag/v0.2.0).
   Intel Macs aren't supported.
@@ -57,7 +59,7 @@ Current release: **v0.2.0**.
    decrypted later by a quantum computer. The code is spent after the first
    attempt, and the admin still has to approve the join before the new device
    is added to the signed roster and given its group secrets.
-2. **Send** — press `Ctrl/Cmd+Shift+V`, paste into the popup, hit Enter. The
+2. **Send** — press `Ctrl+Shift+V`, paste into the popup, hit Enter. The
    clip is encrypted (one fresh content key per clip, wrapped per recipient
    via HPKE with a post-quantum group secret mixed in) and published to the
    relay.
