@@ -1,6 +1,6 @@
 [package]
 name = "fwoosh"
-version = "0.1.1"
+version = "0.2.0"
 description = "Fwoosh encrypted clipboard sync"
 authors = ["Fwoosh contributors"]
 edition = "2021"
