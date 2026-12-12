@@ -6,6 +6,14 @@ This project uses SemVer. Release tags should use the form `vX.Y.Z`.
 
 ## Unreleased
 
+## 0.2.0
+
+- Speed up file transfers on long or lossy network paths, and show where a
+  sent file came from.
+- Fix low-contrast buttons across themes and rename the default Halfshell
+  theme to Aurora.
+- Add the glass reskin and one-time link codes for joining a group.
+- Allow removing groups created before post-quantum keys.
 - Make confidentiality hold against a future quantum computer. Link codes now
   run ML-KEM-768 alongside SPAKE2, and every HPKE key wrap (clips, pairing
   requests and grants, file-transfer offers) uses PSK mode with a symmetric
