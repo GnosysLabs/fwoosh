@@ -10,12 +10,33 @@ on all your paired devices, instantly, using the free public
   (self-hostable) for compressed encrypted clips and file-transfer signaling.
   Larger clips use encrypted ntfy attachments; P2P file transfers use WebRTC
   data channels.
-- **Crypto:** signed envelope encryption — XChaCha20-Poly1305 + HPKE recipient
-  wrapping (RFC 9180) + Ed25519 signatures + an append-only, signed roster log
-  with epochs and revocation. File transfers use their own encrypted chunk
-  stream plus checksum verification.
+- **Crypto:** hybrid post-quantum encryption. Content is sealed with
+  XChaCha20-Poly1305 and each key is wrapped per recipient with HPKE (RFC 9180)
+  in PSK mode, where the PSK is a group secret that descends from a one-time
+  ML-KEM-768 (FIPS 203) exchange made when each device is linked. An attacker
+  has to break both X25519 and ML-KEM to read recorded traffic. Clips and the
+  append-only roster log (epochs, revocation) are signed with Ed25519. File
+  transfers use their own encrypted chunk stream plus checksum verification.
+  See the [threat model](#threat-model-honest) for what is and isn't
+  quantum-safe.
 - **Cost:** $0 to run. Uses the free public [ntfy.sh](https://ntfy.sh) relay by
   default. No accounts, no central database or file storage.
+
+## Download
+
+Current release: **v0.2.0**.
+
+- **Windows:** get Fwoosh from the Microsoft Store.
+- **macOS (Apple Silicon):** download the signed and notarized `.dmg` from
+  [GitHub Releases](https://github.com/GnosysLabs/fwoosh/releases/tag/v0.2.0).
+  Intel Macs aren't supported.
+- **Android / iOS:** not published yet; see [mobile development](docs/mobile.md)
+  to build them yourself.
+
+> **Upgrading from a build before 0.2.0:** the post-quantum change is a
+> deliberate wire-protocol break. Groups created by older builds can't be
+> upgraded in place: remove them, install 0.2.0 on every device, and create the
+> group again.
 
 ## How it works
 
@@ -24,14 +45,18 @@ on all your paired devices, instantly, using the free public
 │  Device A   │ ──────────────▶ │  ntfy.sh  │ ──────────────▶ │  Device B   │
 │  (Tauri app)│   HTTPS publish │  (relay)  │  WSS push       │  (Tauri app)│
 └─────────────┘                 └───────────┘                 └─────────────┘
-       └────────────── paired via QR (proof-of-knowledge) ───────────────┘
+       └──── linked with a one-time code (SPAKE2 + ML-KEM-768) ───────────┘
 ```
 
-1. **Pair** — the first device creates a Sync Group and becomes its admin. Its
-   reusable invitation survives restarts and remains valid until revoked;
-   optional temporary invitations expire at a chosen time. QR and copyable URI
-   carry the same invitation. Every join uses an encrypted proof-of-knowledge
-   request and requires explicit admin approval.
+1. **Link** — the first device creates a Sync Group and becomes its admin. To
+   add another device, a device already in the group shows a short one-time
+   link code (like `7KQ4-M9XT`, also shown as a QR code) that works for ten
+   minutes. The new device types or scans it. The two devices run SPAKE2 over
+   the relay with the code as the password, and do one ML-KEM-768 exchange, so
+   a relay observer can't guess the code offline and a recording can't be
+   decrypted later by a quantum computer. The code is spent after the first
+   attempt, and the admin still has to approve the join before the new device
+   is added to the signed roster and given its group secrets.
 2. **Send** — press `Ctrl/Cmd+Shift+V`, paste into the popup, hit Enter. The
    clip is encrypted (one fresh content key per clip, wrapped per recipient
    via HPKE with a post-quantum group secret mixed in) and published to the
@@ -44,31 +69,33 @@ on all your paired devices, instantly, using the free public
 
 ## Status
 
-**Working:** crypto core, roster epochs, durable admin-approved pairing,
-encrypted history, keychain storage, ntfy transport, replay cache, tray/hotkey,
+**Working:** crypto core, hybrid post-quantum key wrapping, roster epochs,
+one-time link codes with admin approval, encrypted history, keychain storage, ntfy transport, replay cache, tray/hotkey,
 manual send UI, explicit-recipient P2P file transfers, and admin revocation
-with encrypted topic-rotation notice. Multiple named Sync Groups keep
-membership, relay topics, and history separate, with an active-group switcher
-for deliberate sends.
+with encrypted topic rotation and per-device rekeying. Multiple named Sync
+Groups keep membership, relay topics, and history separate, with an
+active-group switcher for deliberate sends. The glass UI ships with four
+themes: Aurora (the default), Pearl, Onyx and Melanzana.
 
-**Planned for release:** Linux support, custom relay settings UI, pause sync,
-full room-repair UX, signed and notarized installer releases, mobile device
-validation, and a cross-device installed-app smoke test.
+**Planned:** Linux support, custom relay settings UI, pause sync, full
+room-repair UX, mobile store releases and device validation, and a
+cross-device installed-app smoke test.
 
 | Area | State |
 |---|---|
-| Signed envelope crypto (`crypto.rs`) | 15 tests |
+| Signed envelope crypto (`crypto.rs`) | ✅ 18 tests |
 | Roster log (`roster.rs`) | ✅ 10 tests |
-| Encrypted history (`store.rs`) | 11 tests |
+| Encrypted history (`store.rs`) | ✅ 14 tests |
 | OS keychain (`keychain.rs`) | OS keychain by default; file fallback only by explicit dev opt-in |
 | ntfy transport (`ntfy.rs`) | ✅ 12 tests |
-| Post-quantum layer (`pq.rs`, `commands/group_keys.rs`) | ML-KEM-768 in the link-code exchange; group secrets feed HPKE PSK mode |
-| Pairing (`pairing.rs`) | ✅ 6 tests plus scannable QR generation |
+| Post-quantum layer (`pq.rs`, `commands/group_keys.rs`) | ✅ 8 tests; ML-KEM-768 in the link-code exchange; group secrets feed HPKE PSK mode |
+| Link codes (`link.rs`) | ✅ 22 tests; SPAKE2 + ML-KEM-768, single use, 10-minute expiry, QR display/scan |
+| Pairing (`pairing.rs`) | ✅ 6 tests; encrypted join request, admin approval, roster grant |
 | Sync Groups | Named groups, isolated roster files/history, legacy-room migration, active-group switching |
 | P2P file transfer (`commands/transfer/`) | WebRTC data channels; streamed encrypted chunks; configurable timeout |
 | Desktop shell (tray, hotkey, popup UI) | ✅ builds |
-| Mobile shell (Android / iOS) | Shared protocol core; responsive shell, QR scan, secure storage, file picker streaming, and target CI are wired |
-| Release builds | Built locally (no GitHub CI): Windows on the Windows PC, macOS Developer ID signed and notarized on the Mac |
+| Mobile shell (Android / iOS) | Shared protocol core; responsive shell, QR scan, secure storage, and file picker streaming are wired |
+| Release builds | Built locally (no GitHub CI): Windows MSIX for the Microsoft Store, macOS Apple Silicon DMG Developer ID signed and notarized |
 
 ## Threat model (honest)
 
@@ -115,7 +142,7 @@ validation, and a cross-device installed-app smoke test.
 
 ### Prerequisites
 - Rust (stable), Node.js 20+, npm
-- Windows: a complete VS 2022/2026 C++ workload (or use CI)
+- Windows: a complete VS 2022/2026 C++ workload
 - macOS: Xcode command-line tools
 - Linux: GCC, pkg-config, and development headers for DBus/Secret Service
 
@@ -174,14 +201,14 @@ npm ci
 npm run build:macos
 ```
 
-This creates an ad-hoc-signed `.app` bundle and `.dmg` installer under
+This creates an ad-hoc-signed `.app` bundle and `.dmg` installer for testing under
 `src-tauri/target/<your-target>/release/bundle/`. Ad-hoc signing makes the app
 structurally runnable on Apple Silicon, but it is not notarization: a Mac that
 downloads the app must still approve its first launch in Privacy & Security.
 
 Release builds for other people are Apple Silicon only and are Developer ID
-signed, notarized and stapled on the maintainer's Mac. See
-`HOW-TO-SIGN-MAC-APPS.md` in the parent folder there.
+signed, notarized and stapled on the maintainer's Mac, then attached to a
+GitHub Release. There is no CI build.
 
 ### Build Android and iOS
 
@@ -197,7 +224,7 @@ cd src-tauri && cargo test --lib
 
 ## Versioning
 
-Fwoosh uses SemVer and release tags like `v0.1.0`.
+Fwoosh uses SemVer and release tags like `v0.2.0`.
 
 The app version is stored in `package.json`, `package-lock.json`,
 `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, and
@@ -217,25 +244,28 @@ current version is also shown in the app's Settings menu.
 > **Windows + Git Bash:** because Git Bash's `/usr/bin/link` (GNU coreutils)
 > shadows MSVC's `link.exe` in PATH, builds from Git Bash use
 > `src-tauri/cargo-dev.cmd`, which discovers Visual Studio locally, loads
-> `vcvars64.bat`, and sets a wrapper-scoped Cargo linker override. CI and
-> normal PowerShell/cmd builds should use Cargo's default MSVC discovery.
+> `vcvars64.bat`, and sets a wrapper-scoped Cargo linker override. Normal
+> PowerShell/cmd builds should use Cargo's default MSVC discovery.
 
 ## Project layout
 
 ```
 src-tauri/src/
-  crypto.rs    X25519+Ed25519+HPKE+XChaCha20Poly1305 signed envelopes
+  crypto.rs    X25519+Ed25519+HPKE (PSK mode)+XChaCha20Poly1305 signed envelopes
+  pq.rs        post-quantum layer: ML-KEM-768, group master/topic/pairwise keys
   roster.rs    admin-signed, hash-chained membership log (epochs, revoke)
   store.rs     encrypted local history (SQLite, separate DB key)
   keychain.rs  OS credential storage (device keys + history key)
   ntfy.rs      TLS-enforced publish + WSS subscribe + reconnect
-  pairing.rs   durable invitation URI + reusable HMAC proof-of-knowledge
+  link.rs      one-time link codes: SPAKE2 + ML-KEM-768 over the relay
+  pairing.rs   invitation format + HMAC proof-of-knowledge join requests
   network.rs   Network, invitation, People/contact, and recipient domain types
   commands.rs  thin shared command facade and clipboard-send orchestration
   commands/
     state.rs             shared AppState, settings, wire types, and IPC DTOs
     sync_groups.rs       Sync Group lifecycle, roster persistence, membership
-    pairing_commands.rs  durable invitations and admin-approved pairing
+    pairing_commands.rs  link-code hosting/joining and admin-approved pairing
+    group_keys.rs        group secret storage, delivery, and rekey on removal
     relay.rs             relay subscriptions, publishing, and wire dispatch
     history_commands.rs  clipboard-history IPC commands and DTOs
     transfer/
@@ -243,7 +273,7 @@ src-tauri/src/
       webrtc.rs          WebRTC channels, framing, finalization, and cleanup
     tests.rs             cross-module command regression tests
   lib.rs       desktop lifecycle, tray/Dock behavior, global hotkey, plugin setup
-src/routes/+page.svelte   the popup UI (Svelte + Tailwind)
+src/routes/+page.svelte   the glass popup UI and themes (Svelte + Tailwind)
 ```
 
 ## License
