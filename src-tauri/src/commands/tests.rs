@@ -197,10 +197,12 @@ fn startup_selects_the_configured_default_group() {
             SyncGroupConfig {
                 id: first.clone(),
                 name: "My devices".to_string(),
+                relay: None,
             },
             SyncGroupConfig {
                 id: second.clone(),
                 name: "Friends".to_string(),
+                relay: None,
             },
         ],
         active_sync_group_id: Some(second),
@@ -237,7 +239,7 @@ async fn first_created_group_becomes_the_default() {
     *state.groups_dir.lock().await = Some(dir.path().join("groups"));
     std::fs::create_dir_all(state.groups_dir.lock().await.as_ref().unwrap()).unwrap();
 
-    let id = ensure_active_sync_group(&state, "My devices")
+    let id = ensure_active_sync_group(&state, "My devices", None)
         .await
         .unwrap();
     let settings = state.settings.lock().await;
@@ -253,15 +255,20 @@ fn adding_another_group_preserves_the_existing_default() {
         sync_groups: vec![SyncGroupConfig {
             id: first.clone(),
             name: "My devices".to_string(),
+            relay: None,
         }],
         active_sync_group_id: Some(first.clone()),
         default_sync_group_id: Some(first.clone()),
         ..AppSettings::default()
     };
 
-    let (previous_active, previous_default) =
-        sync_groups::add_sync_group_config(&mut settings, second.clone(), "Friends".to_string())
-            .unwrap();
+    let (previous_active, previous_default) = sync_groups::add_sync_group_config(
+        &mut settings,
+        second.clone(),
+        "Friends".to_string(),
+        None,
+    )
+    .unwrap();
 
     assert_eq!(previous_active.as_deref(), Some(first.as_str()));
     assert_eq!(previous_default.as_deref(), Some(first.as_str()));
@@ -301,10 +308,12 @@ fn removing_a_default_group_selects_a_safe_replacement() {
             SyncGroupConfig {
                 id: first.clone(),
                 name: "My devices".to_string(),
+                relay: None,
             },
             SyncGroupConfig {
                 id: second.clone(),
                 name: "Friends".to_string(),
+                relay: None,
             },
         ],
         active_sync_group_id: Some(first.clone()),
@@ -342,20 +351,26 @@ fn group_admin_cannot_leave_members_orphaned() {
         .verify_next(with_member)
         .unwrap();
 
-    assert!(
-        sync_groups::ensure_group_can_be_left_locally(&admin.signing_pub, Some(&verified), false)
-            .unwrap_err()
-            .contains("cannot leave while other devices remain")
-    );
-    assert!(
-        sync_groups::ensure_group_can_be_left_locally(&member.signing_pub, Some(&verified), false)
-            .is_ok()
-    );
+    assert!(sync_groups::ensure_group_can_be_left_locally(
+        &admin.signing_pub,
+        Some(&verified),
+        false
+    )
+    .unwrap_err()
+    .contains("cannot leave while other devices remain"));
+    assert!(sync_groups::ensure_group_can_be_left_locally(
+        &member.signing_pub,
+        Some(&verified),
+        false
+    )
+    .is_ok());
     // A group from before post-quantum keys can always be deleted locally.
-    assert!(
-        sync_groups::ensure_group_can_be_left_locally(&admin.signing_pub, Some(&verified), true)
-            .is_ok()
-    );
+    assert!(sync_groups::ensure_group_can_be_left_locally(
+        &admin.signing_pub,
+        Some(&verified),
+        true
+    )
+    .is_ok());
     assert!(
         sync_groups::ensure_group_can_be_left_locally(&admin.signing_pub, None, false)
             .unwrap_err()
@@ -428,10 +443,12 @@ async fn background_join_request_requires_switching_to_its_group() {
             SyncGroupConfig {
                 id: first.clone(),
                 name: "My devices".to_string(),
+                relay: None,
             },
             SyncGroupConfig {
                 id: second.clone(),
                 name: "Friends".to_string(),
+                relay: None,
             },
         ];
         settings.active_sync_group_id = Some(first);
@@ -957,6 +974,7 @@ async fn receiver_behind_by_multiple_epochs_catches_up_and_opens_deferred_clip()
         s.sync_groups.push(SyncGroupConfig {
             id: group_id.to_string(),
             name: "Personal".to_string(),
+            relay: None,
         });
         s.active_sync_group_id = Some(group_id.to_string());
     }
@@ -985,6 +1003,7 @@ async fn receiver_behind_by_multiple_epochs_catches_up_and_opens_deferred_clip()
         s.sync_groups.push(SyncGroupConfig {
             id: group_id.to_string(),
             name: "Personal".to_string(),
+            relay: None,
         });
         s.active_sync_group_id = Some(group_id.to_string());
     }
@@ -1141,6 +1160,7 @@ async fn stale_epoch_sender_triggers_roster_chain_push_and_flags_stale_send() {
         s.sync_groups.push(SyncGroupConfig {
             id: group_id.to_string(),
             name: "Personal".to_string(),
+            relay: None,
         });
         s.active_sync_group_id = Some(group_id.to_string());
     }
@@ -1282,6 +1302,7 @@ async fn keyed_state(keys: DeviceKeypairs, roster: &VerifiedRoster, db_key: u8) 
         settings.sync_groups.push(SyncGroupConfig {
             id: KEY_TEST_GROUP.to_string(),
             name: "Personal".to_string(),
+            relay: None,
         });
         settings.active_sync_group_id = Some(KEY_TEST_GROUP.to_string());
     }

@@ -26,6 +26,16 @@ pub fn load_settings(path: &Path) -> AppSettings {
                 if let Ok(name) = sanitize_sync_group_name(&group.name) {
                     group.name = name;
                 }
+                group.relay = group.relay.take().and_then(sanitize_relay_config);
+            }
+            settings.default_relay = settings
+                .default_relay
+                .take()
+                .and_then(sanitize_relay_config);
+            // People who already had groups before custom relays existed are
+            // on ntfy.sh and shouldn't be asked the first-launch question.
+            if !settings.sync_groups.is_empty() {
+                settings.relay_choice_made = true;
             }
             let valid_active = settings
                 .active_sync_group_id
@@ -96,6 +106,7 @@ pub fn prepare_sync_groups(
             settings.sync_groups.push(SyncGroupConfig {
                 id: id.clone(),
                 name: "My devices".to_string(),
+                relay: None,
             });
             settings.active_sync_group_id = Some(id.clone());
             settings.default_sync_group_id = Some(id);
@@ -293,6 +304,7 @@ pub(super) fn add_sync_group_config(
     settings: &mut AppSettings,
     id: String,
     name: String,
+    relay: Option<RelayConfig>,
 ) -> Result<(Option<String>, Option<String>), String> {
     if settings.sync_groups.len() >= 32 {
         return Err("at most 32 sync groups are supported".to_string());
@@ -308,6 +320,7 @@ pub(super) fn add_sync_group_config(
     settings.sync_groups.push(SyncGroupConfig {
         id: id.clone(),
         name,
+        relay,
     });
     if !default_is_valid {
         settings.default_sync_group_id = Some(id);
@@ -318,6 +331,7 @@ pub(super) fn add_sync_group_config(
 pub(super) async fn ensure_active_sync_group(
     state: &Arc<AppState>,
     default_name: &str,
+    relay: Option<RelayConfig>,
 ) -> Result<String, String> {
     let existing = {
         let settings = state.settings.lock().await;
@@ -327,6 +341,24 @@ pub(super) async fn ensure_active_sync_group(
             .filter(|active| settings.sync_groups.iter().any(|group| &group.id == active))
     };
     if let Some(existing) = existing {
+        // A group with no roster yet has no members to keep in step, so it
+        // simply moves to the relay this create/join needs.
+        if state.roster.lock().await.is_none() {
+            let changed = {
+                let mut settings = state.settings.lock().await;
+                match settings.sync_groups.iter_mut().find(|g| g.id == existing) {
+                    Some(group) if group.relay != relay => {
+                        group.relay = relay.clone();
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if changed {
+                persist_settings(state).await?;
+            }
+            apply_active_relay(state, &relay).await;
+        }
         return Ok(existing);
     }
 
@@ -338,6 +370,7 @@ pub(super) async fn ensure_active_sync_group(
         settings.sync_groups.push(SyncGroupConfig {
             id: id.clone(),
             name,
+            relay: relay.clone(),
         });
         settings.active_sync_group_id = Some(id.clone());
         if settings
@@ -364,6 +397,7 @@ pub(super) async fn ensure_active_sync_group(
         *state.roster_path.lock().await = None;
         return Err(error);
     }
+    apply_active_relay(state, &relay).await;
     Ok(id)
 }
 
@@ -407,6 +441,8 @@ pub(super) async fn activate_sync_group(
     let roster_path = group_roster_path(&groups_dir, group_id)?;
     let roster = load_persisted_roster(&roster_path);
     let topic = roster.as_ref().map(|verified| verified.topic().to_string());
+    let relay = group_relay(&*state.settings.lock().await, group_id);
+    apply_active_relay(state, &relay).await;
     *state.roster_path.lock().await = Some(roster_path);
     *state.roster.lock().await = roster;
     state.settings.lock().await.active_sync_group_id = Some(group_id.to_string());
@@ -444,6 +480,7 @@ pub async fn sync_groups(state: State<'_, Arc<AppState>>) -> Result<Vec<SyncGrou
             load_persisted_roster(&path)
         };
         out.push(SyncGroupDto {
+            relay: relay_display(&group.relay),
             id: group.id,
             name: group.name,
             active,
@@ -547,7 +584,8 @@ pub async fn create_sync_group(
     let id = network::new_id();
     let (previous_id, previous_default_id) = {
         let mut settings = state.settings.lock().await;
-        add_sync_group_config(&mut settings, id.clone(), name)?
+        let relay = settings.default_relay.clone();
+        add_sync_group_config(&mut settings, id.clone(), name, relay)?
     };
     if let Err(error) = persist_settings(state.inner()).await {
         let mut settings = state.settings.lock().await;
@@ -636,7 +674,8 @@ pub async fn create_room(
     app: tauri::AppHandle,
     label: String,
 ) -> Result<PairingCodeDto, String> {
-    ensure_active_sync_group(state.inner(), "My devices").await?;
+    let relay = state.settings.lock().await.default_relay.clone();
+    ensure_active_sync_group(state.inner(), "My devices", relay).await?;
     create_roster_for_active_group(state.inner(), app, label).await
 }
 
@@ -973,10 +1012,7 @@ pub(super) fn ensure_group_can_be_left_locally(
     })?;
     // A group from before post-quantum keys cannot sync or remove devices on
     // this build, so there is nobody left to orphan: let the admin delete it.
-    if !predates_pq
-        && verified.entry.admin_id == *device_id
-        && verified.entry.devices.len() > 1
-    {
+    if !predates_pq && verified.entry.admin_id == *device_id && verified.entry.devices.len() > 1 {
         return Err(
             "A group admin cannot leave while other devices remain. Remove the other devices before leaving this group."
                 .to_string(),

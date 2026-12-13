@@ -7,8 +7,8 @@ A free, open-source **clipboard sync and P2P file sharing** app with
 your paired devices, instantly, using the free public
 [ntfy.sh](https://ntfy.sh) relay. **No servers to set up.**
 
-- **Transport:** the public [ntfy.sh](https://ntfy.sh) relay by default
-  (self-hostable) for compressed encrypted clips and file-transfer signaling.
+- **Transport:** the public [ntfy.sh](https://ntfy.sh) relay by default, or
+  [your own ntfy server](#use-your-own-ntfy-server), for compressed encrypted clips and file-transfer signaling.
   Larger clips use encrypted ntfy attachments; P2P file transfers use WebRTC
   data channels.
 - **Crypto:** hybrid post-quantum encryption. Content is sealed with
@@ -79,7 +79,7 @@ Groups keep membership, relay topics, and history separate, with an
 active-group switcher for deliberate sends. The glass UI ships with four
 themes: Aurora (the default), Pearl, Onyx and Melanzana.
 
-**Planned:** Linux support, custom relay settings UI, pause sync, full
+**Planned:** Linux support, pause sync, full
 room-repair UX, mobile store releases and device validation, and a
 cross-device installed-app smoke test.
 
@@ -89,7 +89,7 @@ cross-device installed-app smoke test.
 | Roster log (`roster.rs`) | ✅ 10 tests |
 | Encrypted history (`store.rs`) | ✅ 14 tests |
 | OS keychain (`keychain.rs`) | OS keychain by default; file fallback only by explicit dev opt-in |
-| ntfy transport (`ntfy.rs`) | ✅ 12 tests |
+| ntfy transport (`ntfy.rs`) | ✅ 14 tests; custom relays with optional access tokens |
 | Post-quantum layer (`pq.rs`, `commands/group_keys.rs`) | ✅ 8 tests; ML-KEM-768 in the link-code exchange; group secrets feed HPKE PSK mode |
 | Link codes (`link.rs`) | ✅ 22 tests; SPAKE2 + ML-KEM-768, single use, 10-minute expiry, QR display/scan |
 | Pairing (`pairing.rs`) | ✅ 6 tests; encrypted join request, admin approval, roster grant |
@@ -98,6 +98,79 @@ cross-device installed-app smoke test.
 | Desktop shell (tray, hotkey, popup UI) | ✅ builds |
 | Mobile shell (Android / iOS) | Shared protocol core; responsive shell, QR scan, secure storage, and file picker streaming are wired |
 | Release builds | Built locally (no GitHub CI): Windows MSIX for the Microsoft Store, macOS Apple Silicon DMG Developer ID signed and notarized |
+
+## Use your own ntfy server
+
+Fwoosh works with any self-hosted [ntfy](https://github.com/binwiederhier/ntfy)
+server. The relay only ever sees encrypted, signed blobs on random topic names,
+but running your own means the traffic never leaves infrastructure you control.
+
+**Choosing it in Fwoosh**
+
+- On first launch, Fwoosh asks whether to use the public relay or your own
+  server. You can change it later under **Settings → Advanced → Relay server
+  for new groups**. **Test connection** checks that the server is healthy and
+  that Fwoosh can publish, subscribe, and upload attachments.
+- The relay is stored **per Sync Group**: every device in a group must talk to
+  the same server, so a group stays on the relay it was created on. Changing the
+  setting only affects groups you create afterwards. Existing users stay on
+  ntfy.sh.
+- Link codes for a group on your own server carry the address after an `@`, for
+  example `7KQ4-M9XT@ntfy.example.com`. Type it in full (or scan the QR code) on
+  the new device and it joins on the same server. A code without `@` always
+  means ntfy.sh.
+- If your server needs an access token, set it on the joining device first
+  (Settings → Advanced, same server address), then enter the code.
+
+**What the server needs**
+
+- **HTTPS.** Fwoosh refuses plain `http://` relays. Put ntfy behind a reverse
+  proxy with a real certificate, and make sure the proxy passes WebSocket
+  upgrades (`/<topic>/ws`).
+- **A message cache** (`cache-file`), so devices that were offline or asleep
+  catch up on missed clips.
+- **Attachments** (`attachment-cache-dir`). Clips bigger than about 2.5 KB are
+  sent as encrypted attachments of up to 1.5 MB, so keep
+  `attachment-file-size-limit` at 2M or more (the default is 15M).
+
+A minimal `server.yml`:
+
+```yaml
+base-url: "https://ntfy.example.com"
+listen-http: ":8080"
+behind-proxy: true
+cache-file: "/var/cache/ntfy/cache.db"
+attachment-cache-dir: "/var/cache/ntfy/attachments"
+# Optional: keep strangers off your server.
+auth-file: "/var/lib/ntfy/user.db"
+auth-default-access: "deny-all"
+```
+
+With Docker:
+
+```sh
+docker run -d --name ntfy -p 8080:8080 \
+  -v /etc/ntfy:/etc/ntfy -v /var/cache/ntfy:/var/cache/ntfy -v /var/lib/ntfy:/var/lib/ntfy \
+  binwiederhier/ntfy serve
+```
+
+**Private servers (access tokens).** With `auth-default-access: "deny-all"`,
+create a user for Fwoosh, give it read-write access to all topics (Fwoosh
+picks random topic names, including short-lived ones for link codes), and make
+a token:
+
+```sh
+ntfy user add fwoosh
+ntfy access fwoosh '*' rw
+ntfy token add fwoosh        # prints tk_...
+```
+
+Paste the `tk_...` token into the **Access token** field in Fwoosh on each
+device. It's stored in Fwoosh's local settings file and only ever sent to that
+server.
+
+See the [ntfy server docs](https://github.com/binwiederhier/ntfy/blob/main/docs/config.md)
+for TLS, reverse proxy and rate-limit options.
 
 ## Threat model (honest)
 

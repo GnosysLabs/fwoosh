@@ -44,6 +44,7 @@
   let pairingNetworkId = $state("");
   let pairingQrDataUrl = $state("");
   let pairingExpiresAt = $state(0);
+  let pairingRelay = $state<string | null>(null);
   let pairingIsPermanent = $state(true);
   let pairingTemporary = $state(false);
   let pairingDurationSeconds = $state(600);
@@ -93,6 +94,16 @@
   let savingNetwork = $state(false);
   let diagnosingNetwork = $state(false);
   let reconnectingRelay = $state(false);
+  // Relay server: public ntfy.sh or a self-hosted ntfy server.
+  let relaySettings = $state<RelaySettingsDto | null>(null);
+  let relayMode = $state<"public" | "custom">("public");
+  let relayUrlDraft = $state("");
+  let relayTokenDraft = $state("");
+  let relayTesting = $state(false);
+  let relaySaving = $state(false);
+  let relayTestResult = $state<RelayTestReportDto | null>(null);
+  let relayTestError = $state("");
+  let relayChoicePending = $derived(relaySettings !== null && !relaySettings.choice_made);
   let relayStatus = $state<RelayStatusDto>({
     state: "disconnected",
     message: "Not connected to relay",
@@ -235,6 +246,7 @@
     invite_id: string;
     network_id: string;
     expires_at: number;
+    relay: string | null;
   }
   interface PendingJoinDto {
     request_id: string;
@@ -277,6 +289,22 @@
     connected: boolean;
     member_count: number;
     is_default: boolean;
+    relay: string;
+  }
+  interface RelaySettingsDto {
+    default_url: string | null;
+    default_has_token: boolean;
+    choice_made: boolean;
+    active_relay: string;
+    public_relay: string;
+  }
+  interface RelayTestReportDto {
+    base: string;
+    latency_ms: number;
+    can_publish: boolean;
+    can_subscribe: boolean;
+    attachments: boolean;
+    problems: string[];
   }
   interface DroppedFile {
     grant_id: string | null;
@@ -412,6 +440,7 @@
         stunServersText = "stun:stun.cloudflare.com:3478";
         transferTimeoutMinutes = 60;
       }
+      await refreshRelaySettings(true);
       // Check if we're already in a room (e.g. after restart).
       await refreshSyncGroups();
       await refreshRoom();
@@ -711,6 +740,94 @@
       showStatus("err", String(e));
     } finally {
       savingNetwork = false;
+    }
+  }
+
+  async function refreshRelaySettings(resetDrafts = false) {
+    try {
+      relaySettings = await invoke<RelaySettingsDto>("relay_settings");
+      if (resetDrafts) resetRelayDrafts();
+    } catch {
+      /* ignore while backend initialises */
+    }
+  }
+
+  function resetRelayDrafts() {
+    relayMode = relaySettings?.default_url ? "custom" : "public";
+    relayUrlDraft = relaySettings?.default_url ?? "";
+    relayTokenDraft = "";
+    relayTestResult = null;
+    relayTestError = "";
+  }
+
+  function setRelayMode(mode: "public" | "custom") {
+    relayMode = mode;
+    relayTestResult = null;
+    relayTestError = "";
+  }
+
+  // An empty token field keeps the token already saved for that server.
+  function relayTokenArg(): string | null {
+    return relayTokenDraft.trim() ? relayTokenDraft.trim() : null;
+  }
+
+  async function testRelay(): Promise<RelayTestReportDto | null> {
+    if (relayTesting) return null;
+    relayTesting = true;
+    relayTestResult = null;
+    relayTestError = "";
+    try {
+      const report = await invoke<RelayTestReportDto>("test_relay", {
+        url: relayUrlDraft,
+        token: relayTokenArg(),
+      });
+      relayTestResult = report;
+      return report;
+    } catch (e) {
+      relayTestError = String(e);
+      return null;
+    } finally {
+      relayTesting = false;
+    }
+  }
+
+  // Saves the relay for new groups. A custom relay must pass the test first
+  // (publishing and subscribing); missing attachments only warn.
+  async function saveRelayChoice(): Promise<boolean> {
+    if (relaySaving) return false;
+    if (relayMode === "custom") {
+      if (!relayUrlDraft.trim()) {
+        relayTestError = "Enter your ntfy server's address.";
+        return false;
+      }
+      const report = await testRelay();
+      if (!report || !report.can_publish || !report.can_subscribe) return false;
+    }
+    relaySaving = true;
+    try {
+      relaySettings = await invoke<RelaySettingsDto>("set_default_relay", {
+        url: relayMode === "custom" ? relayUrlDraft : null,
+        token: relayMode === "custom" ? relayTokenArg() : null,
+      });
+      relayUrlDraft = relaySettings.default_url ?? "";
+      relayTokenDraft = "";
+      return true;
+    } catch (e) {
+      relayTestError = String(e);
+      return false;
+    } finally {
+      relaySaving = false;
+    }
+  }
+
+  async function saveRelaySettings() {
+    if (await saveRelayChoice()) {
+      showStatus(
+        "ok",
+        relayMode === "custom"
+          ? `New groups will use ${relaySettings?.default_url?.replace(/^https:\/\//, "")}`
+          : "New groups will use the public relay"
+      );
     }
   }
 
@@ -1130,6 +1247,7 @@
     pairingInviteId = code.invite_id;
     pairingNetworkId = code.network_id;
     pairingExpiresAt = code.expires_at;
+    pairingRelay = code.relay;
     pairingIsPermanent = false;
     pairingCodeUsed = false;
     pairingCodeFailed = false;
@@ -1362,6 +1480,7 @@
   async function refreshSyncGroups() {
     try {
       syncGroups = await invoke<SyncGroupDto[]>("sync_groups");
+      void refreshRelaySettings();
       syncGroupNameDraft = syncGroups.find((group) => group.active)?.name ?? "";
       if (syncGroups.length === 0 && activeView === "devices") activeView = "compose";
     } catch {
@@ -1889,7 +2008,7 @@
         formats: [Format.QRCode],
       });
       const scanned = result.content.trim().replace(/^FWOOSH:/i, "");
-      if (!/^[0-9A-Za-z]{4}-?[0-9A-Za-z]{4}$/.test(scanned)) {
+      if (!/^[0-9A-Za-z]{4}-?[0-9A-Za-z]{4}(@[^\s@]+)?$/.test(scanned)) {
         const message = "That QR code isn’t a Fwoosh link code";
         scanFeedback = message;
         scanFeedbackIsError = true;
@@ -1930,6 +2049,85 @@
     }
   }
 </script>
+
+{#snippet relayForm(idPrefix: string)}
+  <div class="scheme-toggle relay-mode-toggle" role="radiogroup" aria-label="Relay server">
+    <button
+      class:active={relayMode === "public"}
+      role="radio"
+      aria-checked={relayMode === "public"}
+      onclick={() => setRelayMode("public")}>Public relay</button
+    >
+    <button
+      class:active={relayMode === "custom"}
+      role="radio"
+      aria-checked={relayMode === "custom"}
+      onclick={() => setRelayMode("custom")}>My own server</button
+    >
+  </div>
+  {#if relayMode === "public"}
+    <p class="settings-help">
+      {relaySettings?.public_relay ?? "ntfy.sh"}: free and nothing to set up. Clips are end-to-end encrypted, so the relay can't read them.
+    </p>
+  {:else}
+    <p class="settings-help">Use an ntfy server you run. Every device in a group has to use the same server.</p>
+    <label class="settings-title" for={`${idPrefix}-relay-url`}>Server address</label>
+    <input
+      id={`${idPrefix}-relay-url`}
+      class="settings-input"
+      type="url"
+      inputmode="url"
+      placeholder="https://ntfy.example.com"
+      autocomplete="off"
+      autocapitalize="off"
+      spellcheck="false"
+      bind:value={relayUrlDraft}
+      oninput={() => {
+        relayTestResult = null;
+        relayTestError = "";
+      }}
+      onkeydown={(e) => e.stopPropagation()}
+    />
+    <label class="settings-title" for={`${idPrefix}-relay-token`}>Access token <span>(optional)</span></label>
+    <input
+      id={`${idPrefix}-relay-token`}
+      class="settings-input"
+      type="password"
+      placeholder={relaySettings?.default_has_token && relayUrlDraft.trim() === (relaySettings?.default_url ?? "")
+        ? "Saved. Leave blank to keep it"
+        : "tk_…"}
+      autocomplete="off"
+      spellcheck="false"
+      bind:value={relayTokenDraft}
+      onkeydown={(e) => e.stopPropagation()}
+    />
+    <button
+      class="mini-action full"
+      onclick={() => void testRelay()}
+      disabled={relayTesting || !relayUrlDraft.trim()}
+    >{relayTesting ? "Testing…" : "Test connection"}</button>
+  {/if}
+  {#if relayTestResult}
+    <div
+      class="network-diagnostics {relayTestResult.problems.length === 0 ? 'ok' : relayTestResult.can_publish && relayTestResult.can_subscribe ? 'warning' : 'error'}"
+      role="status"
+      aria-live="polite"
+    >
+      <strong>
+        {relayTestResult.can_publish && relayTestResult.can_subscribe
+          ? `Connected to ${relayTestResult.base.replace(/^https:\/\//, "")} in ${relayTestResult.latency_ms} ms`
+          : `${relayTestResult.base.replace(/^https:\/\//, "")} answered, but Fwoosh can't use it yet`}
+      </strong>
+      {#each relayTestResult.problems as problem}
+        <span>{problem}</span>
+      {/each}
+    </div>
+  {:else if relayTestError}
+    <div class="network-diagnostics error" role="alert">
+      <span>{relayTestError}</span>
+    </div>
+  {/if}
+{/snippet}
 
 <svelte:window on:keydown={onKeydown} on:click={closeSettingsOnOutsideClick} />
 
@@ -2054,6 +2252,9 @@
               <span class="connection-indicator" class:live={relayIsLive} class:reconnecting={relayIsReconnecting} aria-hidden="true"></span>
               <span>{connectionLabel}</span>
             </div>
+            {#if activeSyncGroup}
+              <p class="settings-help relay-current">Relay: {relaySettings?.active_relay ?? activeSyncGroup.relay}</p>
+            {/if}
             <div class="settings-button-row">
               {#if inRoom}
                 <button
@@ -2109,6 +2310,15 @@
           </div>
           <details class="settings-section settings-advanced">
             <summary class="settings-title">Advanced</summary>
+            <div class="settings-title">Relay server for new groups</div>
+            <p class="settings-help">Groups you already have stay on the relay they were made on.</p>
+            {@render relayForm("settings")}
+            <button
+              class="mini-action full"
+              onclick={saveRelaySettings}
+              disabled={relaySaving || relayTesting}
+            >{relaySaving ? "Saving…" : "Save relay"}</button>
+            <div class="settings-divider" aria-hidden="true"></div>
             <label class="settings-title" for="stun-servers">STUN servers</label>
             <p class="settings-help">Help devices on different networks connect directly. Separate with commas.</p>
             <textarea
@@ -2294,7 +2504,25 @@
         </div>
       {/if}
 
-      {#if !inRoom}
+      {#if !inRoom && !activeSyncGroup && relayChoicePending}
+        <div class="room-empty initial-setup relay-choice">
+          <div class="onboarding-intro">
+            <h2>Pick a relay</h2>
+            <p>Fwoosh sends your encrypted clips through a relay. Use the free public one, or your own ntfy server.</p>
+          </div>
+          <div class="relay-choice-form">
+            {@render relayForm("onboarding")}
+          </div>
+          <div class="room-actions">
+            <button
+              class="ghost onboarding-create"
+              onclick={() => void saveRelayChoice()}
+              disabled={relaySaving || relayTesting}
+            >{relaySaving || relayTesting ? "Checking…" : "Continue"}</button>
+          </div>
+          <p class="settings-help relay-choice-note">You can change this later in Settings, Advanced.</p>
+        </div>
+      {:else if !inRoom}
         <div class="room-empty" class:initial-setup={!activeSyncGroup}>
           {#if !activeSyncGroup}
             <div class="onboarding-intro">
@@ -2339,7 +2567,7 @@
               class="join-input"
               aria-label="Link code"
               placeholder="XXXX-XXXX"
-              maxlength="12"
+              maxlength="140"
               autocapitalize="characters"
               bind:value={joinUri}
               autocomplete="off"
@@ -2925,13 +3153,16 @@
           id="new-sync-group-code"
           name="new-sync-group-code"
           class="settings-input link-code-input"
-          maxlength="12"
+          maxlength="140"
           autocomplete="off"
           autocapitalize="characters"
           spellcheck="false"
           placeholder="XXXX-XXXX"
           bind:value={newSyncGroupCode}
         />
+        {#if relaySettings?.default_url && !newSyncGroupCode.trim()}
+          <p class="settings-help">The new group will use {relaySettings.default_url.replace(/^https:\/\//, "")}.</p>
+        {/if}
         {#if isMobile}
           <button
             class="ghost scan-pair-btn"
@@ -2988,10 +3219,13 @@
         {#if pairingUri && !pairingCodeFailed}
           {#if !pairingCodeUsed}
             <p class="link-intro">
-              On the new device, open Fwoosh and enter this code.
+              {pairingRelay
+                ? `On the new device, open Fwoosh and enter this code, including the part after @. It tells the device to use ${pairingRelay}.`
+                : "On the new device, open Fwoosh and enter this code."}
             </p>
             <button
               class="link-code"
+              class:long={pairingUri.length > 12}
               class:expired={pairingSecondsLeft <= 0}
               onclick={copyPairingCode}
               title="Copy code"
@@ -9374,5 +9608,46 @@
   :global(html[data-theme]) .card .link-card .pairing-result-actions {
     display: flex;
     gap: 8px;
+  }
+
+  /* Relay server choice (settings + first launch). Colors come from the
+     shared theme tokens so every theme keeps its contrast. */
+  .relay-mode-toggle {
+    margin-bottom: 4px;
+  }
+  .relay-current {
+    margin: 4px 0 0;
+  }
+  .settings-divider {
+    height: 1px;
+    margin: 12px 0 8px;
+    background: var(--line, rgba(127, 127, 127, 0.2));
+  }
+  .relay-choice .onboarding-intro h2 {
+    margin-bottom: 6px;
+  }
+  .relay-choice-form {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    width: 100%;
+    max-width: 340px;
+    margin: 4px auto 10px;
+    text-align: left;
+  }
+  .relay-choice-form .network-diagnostics {
+    margin-top: 4px;
+  }
+  .relay-choice-note {
+    margin: 8px 0 0;
+    text-align: center;
+  }
+  .link-code.long {
+    max-width: 100%;
+    padding: 10px 16px;
+    font-size: 17px;
+    letter-spacing: 0.06em;
+    overflow-wrap: anywhere;
+    text-align: center;
   }
 </style>

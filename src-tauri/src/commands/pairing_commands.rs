@@ -167,7 +167,9 @@ pub(super) async fn start_link_code(
     let code = crate::link::LinkCode::generate();
     let topic = code.topic();
     let (mut exchange, hello) = crate::link::HostExchange::new(&code, invitation_uri.into_bytes());
-    let base = state.ntfy_base.lock().await.clone();
+    // The new device must rendezvous on this group's relay.
+    let relay = group_relay(&*state.settings.lock().await, network_id);
+    let base = relay_base(&relay);
 
     let (relay_tx, mut relay_rx) = tokio::sync::mpsc::channel::<RelayMessage>(32);
     let (sub_stop_tx, sub_stop_rx) = tokio::sync::oneshot::channel();
@@ -217,7 +219,6 @@ pub(super) async fn start_link_code(
                         None => continue,
                         Some(Err(_)) => break LinkHostOutcome::Failed,
                         Some(Ok(offer)) => {
-                            let base = task_state.ntfy_base.lock().await.clone();
                             match ntfy::publish(&base, &topic, &offer.encode(), "link").await {
                                 Ok(_) => break LinkHostOutcome::Answered,
                                 Err(error) => {
@@ -256,8 +257,10 @@ pub(super) async fn start_link_code(
         }
     });
 
+    let (shared_code, relay_display) = share_code(&code.display(), &relay);
     Ok(PairingCodeDto {
-        code: code.display(),
+        code: shared_code,
+        relay: relay_display,
         invite_id: invite.id,
         network_id: invite.network_id,
         expires_at,
@@ -272,13 +275,18 @@ const LINK_RESOLVE_SECS: u64 = 45;
 /// Joining side: run the exchange for a typed code and return the
 /// invitation it carried.
 async fn resolve_link_code(
-    state: &Arc<AppState>,
+    relay: &Option<RelayConfig>,
     code_text: &str,
 ) -> Result<crate::pairing::PairingInvite, String> {
     let code = crate::link::LinkCode::parse(code_text).map_err(|e| e.to_string())?;
     let topic = code.topic();
     let (mut exchange, hello) = crate::link::JoinerExchange::new(&code);
-    let base = state.ntfy_base.lock().await.clone();
+    let base = relay_base(relay);
+    if let Some(relay) = relay {
+        if relay.token.is_some() {
+            ntfy::set_relay_token(&relay.url, relay.token.as_deref());
+        }
+    }
 
     let (relay_tx, mut relay_rx) = tokio::sync::mpsc::channel::<RelayMessage>(32);
     let (sub_stop_tx, sub_stop_rx) = tokio::sync::oneshot::channel();
@@ -295,7 +303,14 @@ async fn resolve_link_code(
     );
     if let Err(error) = ntfy::publish(&base, &topic, &hello.encode(), "link").await {
         let _ = sub_stop_tx.send(());
-        return Err(format!("Couldn't reach the relay: {error}"));
+        let hint = match &error {
+            ntfy::NtfyError::BadStatus(401 | 403, _) => format!(
+                " {} needs an access token. Add it under Settings, Advanced, Relay server.",
+                ntfy::display_base(&base)
+            ),
+            _ => String::new(),
+        };
+        return Err(format!("Couldn't reach the relay: {error}.{hint}"));
     }
 
     let find_host = tokio::time::sleep(std::time::Duration::from_secs(LINK_FIND_HOST_SECS));
@@ -643,9 +658,11 @@ pub async fn join_room(
     code: String,
     label: String,
 ) -> Result<(), String> {
-    let invite = resolve_link_code(state.inner(), &code).await?;
+    let (code, relay_base_url) = split_link_code(&code)?;
+    let relay = join_relay(&*state.settings.lock().await, relay_base_url);
+    let invite = resolve_link_code(&relay, &code).await?;
     let previous_id = state.settings.lock().await.active_sync_group_id.clone();
-    let group_id = ensure_active_sync_group(state.inner(), "My devices").await?;
+    let group_id = ensure_active_sync_group(state.inner(), "My devices", relay).await?;
     if let Err(error) = join_active_sync_group(state.inner(), app.clone(), invite, label).await {
         if previous_id.is_none() {
             remove_sync_group_from_device(state.inner(), &app, &group_id, None).await?;
@@ -664,11 +681,13 @@ pub async fn join_sync_group(
     label: String,
 ) -> Result<(), String> {
     let name = sanitize_sync_group_name(&name)?;
-    let invite = resolve_link_code(state.inner(), &code).await?;
+    let (code, relay_base_url) = split_link_code(&code)?;
+    let relay = join_relay(&*state.settings.lock().await, relay_base_url);
+    let invite = resolve_link_code(&relay, &code).await?;
     let id = network::new_id();
     let (previous_id, previous_default_id) = {
         let mut settings = state.settings.lock().await;
-        add_sync_group_config(&mut settings, id.clone(), name)?
+        add_sync_group_config(&mut settings, id.clone(), name, relay)?
     };
     if let Err(error) = persist_settings(state.inner()).await {
         let mut settings = state.settings.lock().await;

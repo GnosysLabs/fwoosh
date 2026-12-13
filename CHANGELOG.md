@@ -6,6 +6,13 @@ This project uses SemVer. Release tags should use the form `vX.Y.Z`.
 
 ## Unreleased
 
+- Use your own ntfy server. First launch asks whether to use the public
+  ntfy.sh relay or a self-hosted one (with an optional access token), and
+  Settings → Advanced can change it for new groups. Each Sync Group remembers
+  its relay, link codes for custom relays carry the address
+  (`CODE@ntfy.example.com`), and a connection test checks publish, subscribe
+  and attachment support. Existing groups stay on ntfy.sh.
+
 ## 0.2.0
 
 - Speed up file transfers on long or lossy network paths, and show where a

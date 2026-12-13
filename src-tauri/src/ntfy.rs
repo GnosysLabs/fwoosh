@@ -15,7 +15,8 @@
 use base64::Engine;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde::Deserialize;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::{mpsc, Notify};
 use tokio_tungstenite::tungstenite::{self, Message};
@@ -29,6 +30,235 @@ pub const MAX_BODY_BYTES: usize = 3500;
 /// Fwoosh's encrypted attachment ceiling. This leaves ample room below the
 /// public ntfy.sh 2 MB limit for a 1 MiB text clip plus framing overhead.
 pub const MAX_ATTACHMENT_BYTES: usize = 1_500_000;
+
+/// Access tokens for private relays, keyed by normalized https base. Callers
+/// keep passing just a base URL everywhere; the transport looks the token up
+/// when it builds a request, so a token can never leak to a different host.
+static RELAY_TOKENS: RwLock<Option<HashMap<String, String>>> = RwLock::new(None);
+
+/// Remember (or forget, with `None`/empty) the access token for a relay.
+pub fn set_relay_token(base: &str, token: Option<&str>) {
+    let Ok(https_base) = require_tls_base(base) else {
+        return;
+    };
+    let mut guard = RELAY_TOKENS.write().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    match token.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(token) => {
+            map.insert(https_base, token.to_string());
+        }
+        None => {
+            map.remove(&https_base);
+        }
+    }
+}
+
+/// Forget every stored relay token (used before re-registering from settings).
+pub fn clear_relay_tokens() {
+    let mut guard = RELAY_TOKENS.write().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+}
+
+fn relay_token(https_base: &str) -> Option<String> {
+    let guard = RELAY_TOKENS.read().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().and_then(|map| map.get(https_base).cloned())
+}
+
+/// Token for a full request URL: the longest registered base that the URL
+/// starts with (at a path boundary).
+fn token_for_url(url: &str) -> Option<String> {
+    let guard = RELAY_TOKENS.read().unwrap_or_else(|e| e.into_inner());
+    let map = guard.as_ref()?;
+    map.iter()
+        .filter(|(base, _)| {
+            url.strip_prefix(base.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+        .max_by_key(|(base, _)| base.len())
+        .map(|(_, token)| token.clone())
+}
+
+fn bearer(token: &str) -> String {
+    format!("Bearer {token}")
+}
+
+/// Validate and normalize a user-entered relay URL into `https://host[:port][/path]`
+/// with no trailing slash. Rejects plaintext schemes, credentials, query
+/// strings and fragments.
+pub fn normalize_base(input: &str) -> Result<String, NtfyError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(NtfyError::BadMessage("enter a relay address".to_string()));
+    }
+    let https_base = require_tls_base(trimmed)?;
+    let url = reqwest::Url::parse(&https_base)
+        .map_err(|_| NtfyError::BadMessage("that isn't a valid web address".to_string()))?;
+    let host = url.host_str().unwrap_or_default();
+    if url.scheme() != "https" || host.is_empty() {
+        return Err(NtfyError::BadMessage(
+            "that isn't a valid web address".to_string(),
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(NtfyError::BadMessage(
+            "put the access token in the token field, not in the address".to_string(),
+        ));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(NtfyError::BadMessage(
+            "the relay address can't contain ? or #".to_string(),
+        ));
+    }
+    let mut out = format!("https://{}", host.to_ascii_lowercase());
+    if let Some(port) = url.port() {
+        out.push_str(&format!(":{port}"));
+    }
+    let path = url.path().trim_end_matches('/');
+    out.push_str(path);
+    Ok(out)
+}
+
+/// Short, human form of a relay base: `ntfy.example.com[:port][/path]`.
+pub fn display_base(base: &str) -> String {
+    let https_base = require_tls_base(base).unwrap_or_else(|_| base.to_string());
+    https_base.trim_start_matches("https://").to_string()
+}
+
+/// True when `base` is the default public relay.
+pub fn is_default_base(base: &str) -> bool {
+    normalize_base(base).is_ok_and(|b| b == DEFAULT_BASE)
+}
+
+/// What a relay connectivity test found.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RelayTestReport {
+    /// Normalized https base that was tested.
+    pub base: String,
+    /// Round trip of the health endpoint, in milliseconds.
+    pub latency_ms: u64,
+    /// The relay accepted a small published message.
+    pub can_publish: bool,
+    /// The relay let us read a topic.
+    pub can_subscribe: bool,
+    /// The relay accepted a small attachment (needed for clips over ~2.5 KB).
+    pub attachments: bool,
+    /// Human summary of any problem.
+    pub problems: Vec<String>,
+}
+
+fn auth_hint(status: u16) -> Option<&'static str> {
+    match status {
+        401 => Some("the relay needs an access token"),
+        403 => Some("the access token isn't allowed to use this relay's topics"),
+        _ => None,
+    }
+}
+
+/// Check that a relay is reachable and usable by Fwoosh: health endpoint,
+/// publish, subscribe (poll) and attachment upload, all on a throwaway topic
+/// with server-side caching off. `token` is used instead of any stored token.
+pub async fn test_relay(base: &str, token: Option<&str>) -> Result<RelayTestReport, NtfyError> {
+    ensure_rustls_crypto_provider();
+    let https_base = normalize_base(base)?;
+    let token = token.map(str::trim).filter(|t| !t.is_empty());
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(12))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let with_auth = |req: reqwest::RequestBuilder| match token {
+        Some(t) => req.header("Authorization", bearer(t)),
+        None => req,
+    };
+
+    let started = std::time::Instant::now();
+    let health = with_auth(client.get(format!("{https_base}/v1/health")))
+        .send()
+        .await?;
+    let latency_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    if !health.status().is_success() {
+        let status = health.status().as_u16();
+        return Err(NtfyError::BadMessage(format!(
+            "{} answered {status} at /v1/health. Is it an ntfy server?",
+            display_base(&https_base)
+        )));
+    }
+    let healthy = health
+        .json::<serde_json::Value>()
+        .await
+        .ok()
+        .and_then(|v| v.get("healthy").and_then(|h| h.as_bool()))
+        .unwrap_or(false);
+    if !healthy {
+        return Err(NtfyError::BadMessage(format!(
+            "{} doesn't look like a healthy ntfy server",
+            display_base(&https_base)
+        )));
+    }
+
+    let topic = format!("fwoosh-test-{}", crate::roster::new_topic());
+    let topic_url = format!("{https_base}/{topic}");
+    let mut problems = Vec::new();
+
+    let publish = with_auth(client.post(&topic_url))
+        .header("Content-Type", "text/plain")
+        .header("Cache", "no")
+        .body("Zndvb3No")
+        .send()
+        .await?;
+    let can_publish = publish.status().is_success();
+    if !can_publish {
+        let status = publish.status().as_u16();
+        problems.push(format!(
+            "Publishing failed ({status}){}",
+            auth_hint(status)
+                .map(|h| format!(": {h}"))
+                .unwrap_or_default()
+        ));
+    }
+
+    let poll = with_auth(client.get(format!("{topic_url}/json?poll=1&since=all")))
+        .send()
+        .await?;
+    let can_subscribe = poll.status().is_success();
+    if !can_subscribe {
+        let status = poll.status().as_u16();
+        problems.push(format!(
+            "Subscribing failed ({status}){}",
+            auth_hint(status)
+                .map(|h| format!(": {h}"))
+                .unwrap_or_default()
+        ));
+    }
+
+    let mut attachments = false;
+    if can_publish {
+        let upload = with_auth(client.post(&topic_url))
+            .header("Content-Type", "application/octet-stream")
+            .header("X-Filename", "fwoosh.test")
+            .header("X-Message", "Zndvb3No")
+            .header("Cache", "no")
+            .body(vec![0u8; 16])
+            .send()
+            .await?;
+        attachments = upload.status().is_success();
+        if !attachments {
+            problems.push(format!(
+                "Attachments are off ({}). Clips over about 2.5 KB won't sync until the relay sets attachment-cache-dir.",
+                upload.status().as_u16()
+            ));
+        }
+    }
+
+    Ok(RelayTestReport {
+        base: https_base,
+        latency_ms,
+        can_publish,
+        can_subscribe,
+        attachments,
+        problems,
+    })
+}
 
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(30);
@@ -207,6 +437,23 @@ fn ws_url(https_base: &str, topic: &str, since: Option<&str>) -> String {
     format!("{ws}/{topic}/ws{since_query}")
 }
 
+/// Build the WebSocket handshake request, adding the relay token if any.
+fn ws_request(
+    url: &str,
+    token: Option<&str>,
+) -> Result<tungstenite::handshake::client::Request, NtfyError> {
+    use tungstenite::client::IntoClientRequest;
+    let mut request = url.into_client_request()?;
+    if let Some(token) = token {
+        let value = tungstenite::http::HeaderValue::from_str(&bearer(token))
+            .map_err(|_| NtfyError::BadMessage("relay token has invalid characters".to_string()))?;
+        request
+            .headers_mut()
+            .insert(tungstenite::http::header::AUTHORIZATION, value);
+    }
+    Ok(request)
+}
+
 /// A decoded ntfy message delivered to the app.
 #[derive(Debug, Clone)]
 pub struct RelayMessage {
@@ -345,6 +592,9 @@ fn build_attachment_request(
         .header("Content-Type", "application/octet-stream")
         .header("X-Filename", "fwoosh.clip")
         .header("X-Message", notice);
+    if let Some(token) = token_for_url(url) {
+        request = request.header("Authorization", bearer(&token));
+    }
     if options.cache == RelayCache::NoStore {
         request = request.header("Cache", "no");
     }
@@ -370,7 +620,11 @@ pub async fn download_attachment(
         // fetch.
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    let mut response = client.get(&attachment.url).send().await?;
+    let mut download = client.get(&attachment.url);
+    if let Some(token) = relay_token(&https_base) {
+        download = download.header("Authorization", bearer(&token));
+    }
+    let mut response = download.send().await?;
     if !response.status().is_success() {
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
@@ -416,6 +670,9 @@ fn build_publish_request(
     options: PublishOptions,
 ) -> Result<reqwest::Request, reqwest::Error> {
     let mut request = client.post(url).header("Content-Type", "text/plain");
+    if let Some(token) = token_for_url(url) {
+        request = request.header("Authorization", bearer(&token));
+    }
     if options.cache == RelayCache::NoStore {
         request = request.header("Cache", "no");
     }
@@ -753,11 +1010,22 @@ pub fn spawn_subscriber(
             eprintln!("[ntfy] connecting to relay (topic hidden)…");
             emit_subscriber_status(&cfg.status_tx, SubscriberStatusEvent::Connecting);
 
+            let request = match ws_request(&url, relay_token(&https_base).as_deref()) {
+                Ok(request) => request,
+                Err(e) => {
+                    eprintln!("ntfy subscribe aborting: {e}");
+                    emit_subscriber_status(
+                        &cfg.status_tx,
+                        SubscriberStatusEvent::Reconnecting(e.to_string()),
+                    );
+                    return;
+                }
+            };
             let connect_attempt = tokio::select! {
                 _ = &mut shutdown => return,
                 res = tokio::time::timeout(
                     WS_CONNECT_TIMEOUT,
-                    tokio_tungstenite::connect_async(&url),
+                    tokio_tungstenite::connect_async(request),
                 ) => res,
             };
 
@@ -916,6 +1184,64 @@ mod tests {
             require_tls_base("https://ntfy.sh/").unwrap(),
             "https://ntfy.sh"
         );
+    }
+
+    #[test]
+    fn normalize_base_cleans_user_input() {
+        assert_eq!(
+            normalize_base("ntfy.Example.com/").unwrap(),
+            "https://ntfy.example.com"
+        );
+        assert_eq!(
+            normalize_base(" https://relay.example.com:8443/ntfy/ ").unwrap(),
+            "https://relay.example.com:8443/ntfy"
+        );
+        assert_eq!(
+            normalize_base("https://ntfy.sh:443").unwrap(),
+            "https://ntfy.sh"
+        );
+        assert!(normalize_base("http://ntfy.example.com").is_err());
+        assert!(normalize_base("https://user:pw@ntfy.example.com").is_err());
+        assert!(normalize_base("https://ntfy.example.com/?auth=x").is_err());
+        assert!(normalize_base("").is_err());
+        assert!(is_default_base("ntfy.sh"));
+        assert!(!is_default_base("ntfy.example.com"));
+        assert_eq!(
+            display_base("https://relay.example.com:8443"),
+            "relay.example.com:8443"
+        );
+    }
+
+    #[test]
+    fn tokens_only_attach_to_their_own_relay() {
+        set_relay_token("https://private-relay.test", Some("tk_secret"));
+        let client = reqwest::Client::new();
+        let mine = build_publish_request(
+            &client,
+            "https://private-relay.test/topic",
+            "p".to_string(),
+            PublishOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            mine.headers().get("Authorization").unwrap(),
+            "Bearer tk_secret"
+        );
+        let other = build_publish_request(
+            &client,
+            "https://private-relay.test.evil.example/topic",
+            "p".to_string(),
+            PublishOptions::default(),
+        )
+        .unwrap();
+        assert!(other.headers().get("Authorization").is_none());
+        let ws = ws_request("wss://private-relay.test/topic/ws", Some("tk_secret")).unwrap();
+        assert_eq!(
+            ws.headers().get("Authorization").unwrap(),
+            "Bearer tk_secret"
+        );
+        set_relay_token("https://private-relay.test", None);
+        assert!(relay_token("https://private-relay.test").is_none());
     }
 
     #[test]
