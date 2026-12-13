@@ -41,7 +41,7 @@ pub(super) use webrtc::{cancel_all_transfers, cancel_transfers_not_in_roster};
 #[cfg(test)]
 pub(super) use webrtc::{
     cleanup_transfer, cleanup_transfer_if_timeout_token, completed_received_file_path,
-    ensure_receive_destination_available, finalize_received_file_no_overwrite,
+    ensure_receive_destination_available, finalize_received_file_no_overwrite, ice_servers,
     remember_completed_received_file, remove_transfer_matching_sender, take_transfer,
 };
 
@@ -293,15 +293,20 @@ pub(super) fn normalize_transfer_timeout_minutes(minutes: u64) -> Result<u64, St
 pub async fn diagnose_file_transfer_connectivity(
     state: State<'_, Arc<AppState>>,
 ) -> Result<FileTransferConnectivityDiagnosticsDto, String> {
-    let (relay_base, stun_servers) = {
+    let (relay_base, stun_servers, turn_server) = {
         let relay_base = state.ntfy_base.lock().await.clone();
-        let stun_servers = state.settings.lock().await.stun_servers.clone();
-        (relay_base, stun_servers)
+        let settings = state.settings.lock().await;
+        (
+            relay_base,
+            settings.stun_servers.clone(),
+            settings.turn_server.clone(),
+        )
     };
+    let turn_configured = turn_server.is_some();
 
     let (relay_result, ice_result) = tokio::join!(
         ntfy::diagnose_relay(&relay_base),
-        diagnose_ice_candidates(stun_servers)
+        diagnose_ice_candidates(stun_servers, turn_server)
     );
     state.reconnect_notify.notify_waiters();
     let live_ws_status = state.relay_status.lock().await.clone();
@@ -367,6 +372,22 @@ pub async fn diagnose_file_transfer_connectivity(
             "The relay is fine, but the connection check couldn't run."
                 .to_string(),
         )
+    } else if turn_configured && !has_relay_candidate {
+        recommendations.push(
+            "Check the TURN address, username and password, and that UDP to it isn't blocked."
+                .to_string(),
+        );
+        if !has_public_candidate {
+            recommendations.push(
+                "STUN found no public route either, so a VPN or firewall may be blocking UDP."
+                    .to_string(),
+            );
+        }
+        (
+            "warning".to_string(),
+            "Your TURN server didn't answer, so there's no fallback if a direct connection fails."
+                .to_string(),
+        )
     } else if !has_public_candidate && !has_relay_candidate {
         recommendations.push(
             "Pause your VPN or allow outbound UDP to your STUN server, then test again."
@@ -382,6 +403,11 @@ pub async fn diagnose_file_transfer_connectivity(
                 .to_string(),
         )
     } else {
+        if has_relay_candidate {
+            recommendations.push(
+                "Your TURN server works, so transfers can fall back to it.".to_string(),
+            );
+        }
         (
             if ice.as_ref().is_some_and(|result| result.gathering_complete) {
                 "ok"
@@ -468,14 +494,15 @@ pub async fn start_file_send(
     let connected = Arc::new(AtomicBool::new(false));
     let peer_ringing = Arc::new(AtomicBool::new(false));
     let last_activity = Arc::new(AtomicU64::new(now_unix()));
-    let (stun_servers, transfer_timeout_minutes) = {
+    let (stun_servers, turn_server, transfer_timeout_minutes) = {
         let settings = state.settings.lock().await;
         (
             settings.stun_servers.clone(),
+            settings.turn_server.clone(),
             settings.transfer_timeout_minutes,
         )
     };
-    let peer = new_peer_connection(stun_servers).await?;
+    let peer = new_peer_connection(stun_servers, turn_server).await?;
     install_peer_state_handler(
         &peer,
         app.clone(),
@@ -812,14 +839,15 @@ pub async fn accept_file_transfer(
     let timeout_token = new_timeout_token();
     let connected = Arc::new(AtomicBool::new(false));
     let last_activity = Arc::new(AtomicU64::new(now_unix()));
-    let (stun_servers, transfer_timeout_minutes) = {
+    let (stun_servers, turn_server, transfer_timeout_minutes) = {
         let settings = state.settings.lock().await;
         (
             settings.stun_servers.clone(),
+            settings.turn_server.clone(),
             settings.transfer_timeout_minutes,
         )
     };
-    let peer = match new_peer_connection(stun_servers).await {
+    let peer = match new_peer_connection(stun_servers, turn_server).await {
         Ok(peer) => peer,
         Err(e) => {
             state

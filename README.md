@@ -94,7 +94,7 @@ cross-device installed-app smoke test.
 | Link codes (`link.rs`) | ✅ 22 tests; SPAKE2 + ML-KEM-768, single use, 10-minute expiry, QR display/scan |
 | Pairing (`pairing.rs`) | ✅ 6 tests; encrypted join request, admin approval, roster grant |
 | Sync Groups | Named groups, isolated roster files/history, legacy-room migration, active-group switching |
-| P2P file transfer (`commands/transfer/`) | WebRTC data channels; streamed encrypted chunks; configurable timeout |
+| P2P file transfer (`commands/transfer/`) | WebRTC data channels; streamed encrypted chunks; configurable timeout; optional self-hosted TURN fallback |
 | Desktop shell (tray, hotkey, popup UI) | ✅ builds |
 | Mobile shell (Android / iOS) | Shared protocol core; responsive shell, QR scan, secure storage, and file picker streaming are wired |
 | Release builds | Built locally (no GitHub CI): Windows MSIX for the Microsoft Store, macOS Apple Silicon DMG Developer ID signed and notarized |
@@ -171,6 +171,38 @@ server.
 
 See the [ntfy server docs](https://github.com/binwiederhier/ntfy/blob/main/docs/config.md)
 for TLS, reverse proxy and rate-limit options.
+
+## Use your own TURN server (optional)
+
+File transfers go straight between devices. STUN (Cloudflare's, by default)
+helps them find each other, but a strict NAT, carrier-grade NAT or some VPNs
+can still block a direct connection. If that happens to you, you can run your
+own TURN relay and Fwoosh will fall back to it. Gnosys Labs doesn't run one.
+
+Fwoosh only uses TURN when no direct path works, and file bytes are already
+encrypted with a per-transfer key before they reach WebRTC, so the TURN server
+only ever forwards ciphertext.
+
+A minimal [coturn](https://github.com/coturn/coturn) setup
+(`/etc/turnserver.conf`):
+
+```ini
+listening-port=3478
+realm=turn.example.com
+lt-cred-mech
+user=fwoosh:choose-a-long-password
+# Relay ports; open these (UDP) in your firewall along with 3478.
+min-port=49160
+max-port=49200
+```
+
+Then in Fwoosh, open **Settings → Advanced → TURN server**, enter
+`turn:turn.example.com:3478`, the username and the password, and save. Do this
+on each device that needs it. The password is stored in Fwoosh's local
+settings file and only sent to that server. **Test file transfers** in Settings
+shows whether the TURN server handed out a relay address.
+
+Fwoosh currently supports `turn:` over UDP only (not `turns:` or TCP).
 
 ## Threat model (honest)
 

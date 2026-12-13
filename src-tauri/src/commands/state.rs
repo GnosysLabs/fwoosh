@@ -168,6 +168,22 @@ pub struct AppSettings {
     /// had groups before custom relays existed).
     #[serde(default)]
     pub relay_choice_made: bool,
+    /// Optional self-hosted TURN relay for file transfers. Used only when a
+    /// direct peer-to-peer path can't be found. `None` means STUN only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_server: Option<TurnServerConfig>,
+}
+
+/// A TURN server the person runs themselves (for example coturn). File bytes
+/// are encrypted per transfer before WebRTC, so the server only forwards
+/// ciphertext.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnServerConfig {
+    /// One or more `turn:host[:port]` URLs for the same server.
+    pub urls: Vec<String>,
+    pub username: String,
+    /// Stored locally in settings.json and sent only to this TURN server.
+    pub credential: String,
 }
 
 /// A self-hosted ntfy relay. Every device in a Sync Group must use the same one.
@@ -201,6 +217,7 @@ impl Default for AppSettings {
             default_sync_group_id: None,
             default_relay: None,
             relay_choice_made: false,
+            turn_server: None,
         }
     }
 }
@@ -220,6 +237,11 @@ pub struct SyncGroupDto {
 #[derive(Serialize)]
 pub struct NetworkSettingsDto {
     pub stun_servers: Vec<String>,
+    pub turn_urls: Vec<String>,
+    pub turn_username: String,
+    /// Whether a TURN password is saved. The password itself never goes back
+    /// to the UI.
+    pub turn_credential_saved: bool,
     pub transfer_timeout_minutes: u64,
 }
 

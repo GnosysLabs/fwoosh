@@ -91,6 +91,11 @@
   let deviceLabelDraft = $state("");
   let savingDeviceLabel = $state(false);
   let stunServersText = $state("");
+  // Optional self-hosted TURN server (relay fallback for file transfers).
+  let turnUrlsText = $state("");
+  let turnUsername = $state("");
+  let turnCredentialDraft = $state("");
+  let turnCredentialSaved = $state(false);
   let transferTimeoutMinutes = $state(60);
   let savingNetwork = $state(false);
   let diagnosingNetwork = $state(false);
@@ -433,9 +438,15 @@
       try {
         const network = await invoke<{
           stun_servers: string[];
+          turn_urls: string[];
+          turn_username: string;
+          turn_credential_saved: boolean;
           transfer_timeout_minutes: number;
         }>("network_settings");
         stunServersText = network.stun_servers.join(", ");
+        turnUrlsText = (network.turn_urls ?? []).join(", ");
+        turnUsername = network.turn_username ?? "";
+        turnCredentialSaved = !!network.turn_credential_saved;
         transferTimeoutMinutes = network.transfer_timeout_minutes || 60;
       } catch {
         stunServersText = "stun:stun.cloudflare.com:3478";
@@ -731,11 +742,21 @@
         .map((s) => s.trim())
         .filter(Boolean);
       const transferTimeout = Math.trunc(Number(transferTimeoutMinutes));
+      const turnUrls = turnUrlsText
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
       await invoke("set_network_settings", {
         stunServers,
         transferTimeoutMinutes: transferTimeout,
+        turnUrls,
+        turnUsername: turnUsername.trim(),
+        turnCredential: turnCredentialDraft || null,
       });
       transferTimeoutMinutes = transferTimeout;
+      turnCredentialSaved = turnUrls.length > 0;
+      if (turnUrls.length === 0) turnUsername = "";
+      turnCredentialDraft = "";
       showStatus("ok", "Group settings updated");
     } catch (e) {
       showStatus("err", String(e));
@@ -2369,6 +2390,46 @@
               bind:value={stunServersText}
               onkeydown={(e) => e.stopPropagation()}
             ></textarea>
+            </div>
+            <div class="settings-field">
+            <div class="settings-label-row">
+              <label class="settings-title" for="turn-urls">TURN server <span>(optional)</span></label>
+              {@render helpTip("turn", "Your own TURN relay, like coturn. Fwoosh only uses it when devices can't connect directly, and it only ever sees encrypted data. turn: over UDP only. Leave empty to turn it off.")}
+            </div>
+            <input
+              id="turn-urls"
+              name="turn-urls"
+              class="settings-input"
+              placeholder="turn:turn.example.com:3478"
+              autocomplete="off"
+              spellcheck="false"
+              bind:value={turnUrlsText}
+              onkeydown={(e) => e.stopPropagation()}
+            />
+            {#if turnUrlsText.trim()}
+              <input
+                id="turn-username"
+                name="turn-username"
+                class="settings-input"
+                placeholder="Username"
+                aria-label="TURN username"
+                autocomplete="off"
+                spellcheck="false"
+                bind:value={turnUsername}
+                onkeydown={(e) => e.stopPropagation()}
+              />
+              <input
+                id="turn-credential"
+                name="turn-credential"
+                class="settings-input"
+                type="password"
+                placeholder={turnCredentialSaved ? "Password saved (type to change)" : "Password"}
+                aria-label="TURN password"
+                autocomplete="off"
+                bind:value={turnCredentialDraft}
+                onkeydown={(e) => e.stopPropagation()}
+              />
+            {/if}
             </div>
             <div class="settings-field">
             <div class="settings-label-row">
