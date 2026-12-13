@@ -72,6 +72,7 @@
   let devices = $state<DeviceDto[]>([]);
   let theme = $state<Theme>("aurora");
   let settingsOpen = $state(false);
+  let openHelpTip = $state("");
   let legalDocument = $state<LegalDocument | null>(null);
   let syncGroups = $state<SyncGroupDto[]>([]);
   let switchingGroup = $state(false);
@@ -1438,6 +1439,9 @@
   }
 
   function closeSettingsOnOutsideClick(event: MouseEvent) {
+    if (openHelpTip && !(event.target instanceof Element && event.target.closest(".help-tip-btn"))) {
+      openHelpTip = "";
+    }
     if (!settingsOpen || !(event.target instanceof Node)) return;
     if (settingsMenu?.contains(event.target) || settingsButton?.contains(event.target)) return;
     settingsOpen = false;
@@ -1923,6 +1927,10 @@
       send();
     }
     if (e.key === "Escape") {
+      if (openHelpTip) {
+        openHelpTip = "";
+        return;
+      }
       if (legalDocument) {
         closeLegalDocument();
         return;
@@ -2050,6 +2058,22 @@
   }
 </script>
 
+{#snippet helpTip(id: string, text: string)}
+  <button
+    type="button"
+    class="help-tip-btn"
+    class:open={openHelpTip === id}
+    aria-label="More info"
+    aria-describedby={`help-tip-${id}`}
+    aria-expanded={openHelpTip === id}
+    onclick={(e) => {
+      e.stopPropagation();
+      openHelpTip = openHelpTip === id ? "" : id;
+    }}>?</button
+  >
+  <span id={`help-tip-${id}`} class="help-tip-bubble" class:open={openHelpTip === id} role="tooltip">{text}</span>
+{/snippet}
+
 {#snippet relayForm(idPrefix: string)}
   <div class="scheme-toggle relay-mode-toggle" role="radiogroup" aria-label="Relay server">
     <button
@@ -2066,11 +2090,9 @@
     >
   </div>
   {#if relayMode === "public"}
-    <p class="settings-help">
-      {relaySettings?.public_relay ?? "ntfy.sh"}: free and nothing to set up. Clips are end-to-end encrypted, so the relay can't read them.
-    </p>
+    <p class="settings-help">{relaySettings?.public_relay ?? "ntfy.sh"}, free with no setup.</p>
   {:else}
-    <p class="settings-help">Use an ntfy server you run. Every device in a group has to use the same server.</p>
+    <p class="settings-help">An ntfy server you run.</p>
     <label class="settings-title" for={`${idPrefix}-relay-url`}>Server address</label>
     <input
       id={`${idPrefix}-relay-url`}
@@ -2088,7 +2110,10 @@
       }}
       onkeydown={(e) => e.stopPropagation()}
     />
-    <label class="settings-title" for={`${idPrefix}-relay-token`}>Access token <span>(optional)</span></label>
+    <div class="settings-label-row">
+      <label class="settings-title" for={`${idPrefix}-relay-token`}>Access token <span>(optional)</span></label>
+      {@render helpTip(`${idPrefix}-token`, "Only needed if your ntfy server requires sign-in. It's stored on this device and only sent to that server.")}
+    </div>
     <input
       id={`${idPrefix}-relay-token`}
       class="settings-input"
@@ -2247,7 +2272,10 @@
             </div>
           </div>
           <div class="settings-section">
-            <div class="settings-title">Connection</div>
+            <div class="settings-label-row">
+              <div class="settings-title">Connection</div>
+              {@render helpTip("connection", "Clips go through the relay. Files go directly between your devices, and \"Test file transfers\" checks whether this network allows that.")}
+            </div>
             <div class="settings-connection-state" class:live={relayIsLive}>
               <span class="connection-indicator" class:live={relayIsLive} class:reconnecting={relayIsReconnecting} aria-hidden="true"></span>
               <span>{connectionLabel}</span>
@@ -2281,18 +2309,6 @@
                 aria-live="polite"
               >
                 <strong>{networkDiagnostics.summary}</strong>
-                <span>{networkDiagnostics.relay_message}</span>
-                <span>{networkDiagnostics.ice_message}</span>
-                <span>
-                  Candidates: {networkDiagnostics.host_candidates} local,
-                  {networkDiagnostics.server_reflexive_candidates} public,
-                  {networkDiagnostics.relay_candidates} relayed
-                </span>
-                {#if networkDiagnostics.candidate_types.length > 0}
-                  <span>
-                    Types: {Array.from(new Set(networkDiagnostics.candidate_types)).join(", ")}
-                  </span>
-                {/if}
                 {#if networkDiagnostics.recommendations.length > 0}
                   <ul>
                     {#each networkDiagnostics.recommendations as recommendation}
@@ -2300,6 +2316,21 @@
                     {/each}
                   </ul>
                 {/if}
+                <details class="diagnostics-details">
+                  <summary>Details</summary>
+                  <span>{networkDiagnostics.relay_message}</span>
+                  <span>{networkDiagnostics.ice_message}</span>
+                  <span>
+                    Candidates: {networkDiagnostics.host_candidates} local,
+                    {networkDiagnostics.server_reflexive_candidates} public,
+                    {networkDiagnostics.relay_candidates} relayed
+                  </span>
+                  {#if networkDiagnostics.candidate_types.length > 0}
+                    <span>
+                      Types: {Array.from(new Set(networkDiagnostics.candidate_types)).join(", ")}
+                    </span>
+                  {/if}
+                </details>
               </div>
             {:else if networkDiagnosticsError}
               <div class="network-diagnostics error" role="alert">
@@ -2310,17 +2341,25 @@
           </div>
           <details class="settings-section settings-advanced">
             <summary class="settings-title">Advanced</summary>
-            <div class="settings-title">Relay server for new groups</div>
-            <p class="settings-help">Groups you already have stay on the relay they were made on.</p>
+            <div class="settings-advanced-body">
+            <div class="settings-field">
+            <div class="settings-label-row">
+              <div class="settings-title">Relay for new groups</div>
+              {@render helpTip("relay", "Clips travel through an ntfy relay, end-to-end encrypted, so the relay can't read them. Groups you already have stay on the relay they were made on, and every device in a group has to use the same one.")}
+            </div>
             {@render relayForm("settings")}
             <button
               class="mini-action full"
               onclick={saveRelaySettings}
               disabled={relaySaving || relayTesting}
             >{relaySaving ? "Saving…" : "Save relay"}</button>
+            </div>
             <div class="settings-divider" aria-hidden="true"></div>
-            <label class="settings-title" for="stun-servers">STUN servers</label>
-            <p class="settings-help">Help devices on different networks connect directly. Separate with commas.</p>
+            <div class="settings-field">
+            <div class="settings-label-row">
+              <label class="settings-title" for="stun-servers">STUN servers</label>
+              {@render helpTip("stun", "STUN servers help devices on different networks find a direct route for file transfers. Separate multiple servers with commas.")}
+            </div>
             <textarea
               id="stun-servers"
               name="stun-servers"
@@ -2330,7 +2369,12 @@
               bind:value={stunServersText}
               onkeydown={(e) => e.stopPropagation()}
             ></textarea>
-            <label class="settings-title" for="transfer-timeout">Give up on a file transfer after (minutes)</label>
+            </div>
+            <div class="settings-field">
+            <div class="settings-label-row">
+              <label class="settings-title" for="transfer-timeout">Transfer timeout <span>(minutes)</span></label>
+              {@render helpTip("timeout", "Fwoosh gives up on a file transfer that hasn't finished after this many minutes.")}
+            </div>
             <input
               id="transfer-timeout"
               name="transfer-timeout"
@@ -2343,9 +2387,11 @@
               bind:value={transferTimeoutMinutes}
               onkeydown={(e) => e.stopPropagation()}
             />
+            </div>
             <button class="mini-action full" onclick={saveNetworkSettings} disabled={savingNetwork}>
               {savingNetwork ? "Saving…" : "Save"}
             </button>
+            </div>
           </details>
           <div class="settings-about">
             <span>Fwoosh {APP_VERSION}</span>
@@ -8137,6 +8183,20 @@
     -webkit-backdrop-filter: var(--glass-blur-strong);
     color: var(--text);
   }
+  :global(html[data-theme]) .card .help-tip-bubble {
+    background:
+      linear-gradient(180deg, var(--glass-hi), transparent 60%),
+      linear-gradient(var(--glass-float), var(--glass-float)),
+      var(--glass-base);
+    border: 1px solid var(--glass-edge);
+    box-shadow:
+      inset 0 1px 0 var(--glass-spec),
+      0 18px 40px -14px var(--glass-shadow),
+      0 2px 8px var(--glass-shadow);
+    backdrop-filter: var(--glass-blur-strong);
+    -webkit-backdrop-filter: var(--glass-blur-strong);
+    color: var(--text);
+  }
   :global(html[data-theme]) .card .private-tooltip::after {
     background: var(--glass-float);
     border-color: var(--glass-edge);
@@ -8581,6 +8641,85 @@
     color: var(--muted);
     font-size: 12px;
     line-height: 1.4;
+  }
+  .settings-label-row {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .settings-label-row .settings-title span {
+    color: var(--muted);
+    font-weight: 500;
+  }
+  .help-tip-btn {
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    width: 16px;
+    height: 16px;
+    min-height: 0;
+    padding: 0;
+    border: 1px solid var(--line, rgba(255, 255, 255, 0.18));
+    border-radius: 50%;
+    background: transparent;
+    color: var(--muted);
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1;
+    cursor: help;
+    box-shadow: none;
+    transition:
+      color 0.12s ease,
+      border-color 0.12s ease;
+  }
+  .help-tip-btn:hover,
+  .help-tip-btn:focus-visible,
+  .help-tip-btn.open {
+    color: var(--text-strong, var(--text));
+    border-color: var(--line-strong, currentColor);
+  }
+  .help-tip-bubble {
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 0;
+    right: 0;
+    z-index: 60;
+    padding: 8px 10px;
+    border: 1px solid var(--line-strong, rgba(255, 255, 255, 0.2));
+    border-radius: 9px;
+    background: var(--field-strong, rgba(16, 18, 22, 0.97));
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1.4;
+    text-transform: none;
+    letter-spacing: normal;
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(-3px);
+    visibility: hidden;
+    transition:
+      opacity 0.14s ease,
+      transform 0.14s ease,
+      visibility 0.14s ease;
+  }
+  .help-tip-btn:hover + .help-tip-bubble,
+  .help-tip-btn:focus-visible + .help-tip-bubble,
+  .help-tip-bubble.open {
+    opacity: 1;
+    transform: translateY(0);
+    visibility: visible;
+  }
+  .diagnostics-details summary {
+    width: fit-content;
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .diagnostics-details[open] {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
   }
   .settings-advanced summary {
     display: flex;
@@ -9649,5 +9788,43 @@
     letter-spacing: 0.06em;
     overflow-wrap: anywhere;
     text-align: center;
+  }
+
+  /* ---- Settings spacing (desktop popover) ---- */
+  .card:not(.mobile) .settings-menu {
+    width: min(320px, calc(100vw - 30px));
+    padding: 16px 16px 14px;
+  }
+  .card .settings-section {
+    gap: 9px;
+    padding-bottom: 14px;
+    margin-bottom: 14px;
+  }
+  .card .settings-section:last-child {
+    padding-bottom: 0;
+  }
+  .card .settings-advanced-body {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding-top: 10px;
+  }
+  .card .settings-field {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .card .settings-help {
+    margin: -3px 0 0;
+  }
+  .card .settings-divider {
+    margin: 0;
+  }
+  .card .settings-menu .network-diagnostics {
+    gap: 6px;
+    padding: 10px 12px;
+  }
+  .card .settings-about {
+    padding-top: 12px;
   }
 </style>

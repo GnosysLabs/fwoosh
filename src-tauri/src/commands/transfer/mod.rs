@@ -347,45 +347,41 @@ pub async fn diagnose_file_transfer_connectivity(
     let mut recommendations = Vec::new();
     let (severity, summary) = if !relay_ok {
         recommendations.push(
-            "Check the VPN, firewall, DNS, or proxy rules for access to the configured ntfy relay."
+            "Check your VPN, firewall, DNS or proxy settings."
                 .to_string(),
         );
         (
             "error".to_string(),
-            "The signaling relay is unreachable, so file-transfer offers and answers cannot be exchanged."
+            "Can't reach the relay, so devices can't set up file transfers."
                 .to_string(),
         )
     } else if ice.is_none() {
         recommendations.push(
-            "Check the saved STUN server addresses, then try without the VPN or firewall filtering."
+            "Check your STUN servers, or try without a VPN."
                 .to_string(),
         );
         recommendations
-            .push("Try a different network if the ICE check continues to fail.".to_string());
+            .push("Try another network if it keeps failing.".to_string());
         (
             "error".to_string(),
-            "The relay is reachable, but Fwoosh could not run its WebRTC connection check."
+            "The relay is fine, but the connection check couldn't run."
                 .to_string(),
         )
     } else if !has_public_candidate && !has_relay_candidate {
         recommendations.push(
-            "Temporarily disable the VPN or allow outbound UDP to the configured STUN server, then run the diagnostic again."
+            "Pause your VPN or allow outbound UDP to your STUN server, then test again."
                 .to_string(),
         );
         recommendations.push(
-            "Try a different network. Host-only candidates usually cannot cross separate NATs."
+            "Or try another network."
                 .to_string(),
         );
         (
             "error".to_string(),
-            "STUN did not discover a public connection candidate. A VPN, firewall, or restrictive NAT is likely blocking direct transfers."
+            "No public route found. A VPN, firewall or strict NAT is likely blocking direct transfers."
                 .to_string(),
         )
     } else {
-        recommendations.push(
-            "STUN is working, but Fwoosh currently has no TURN relay fallback. Symmetric NAT, carrier-grade NAT, and some VPNs can still block peer-to-peer connections."
-                .to_string(),
-        );
         (
             if ice.as_ref().is_some_and(|result| result.gathering_complete) {
                 "ok"
@@ -394,10 +390,10 @@ pub async fn diagnose_file_transfer_connectivity(
             }
             .to_string(),
             if ice.as_ref().is_some_and(|result| result.gathering_complete) {
-                "Relay and STUN checks passed. Direct connectivity still depends on the other device's network."
+                "Looks good. Strict NATs and some VPNs on either end can still block transfers."
                     .to_string()
             } else {
-                "A public candidate was found, but ICE gathering did not complete before the diagnostic timeout."
+                "Found a public route, but the check timed out before finishing."
                     .to_string()
             },
         )
