@@ -13,7 +13,14 @@
 
 mod group_keys;
 pub mod pairing_commands;
+pub mod relay_settings;
 pub mod sync_groups;
+
+use relay_settings::{
+    apply_active_relay, group_relay, join_relay, relay_base, relay_display, sanitize_relay_config,
+    share_code, split_link_code,
+};
+pub use relay_settings::{register_relay_tokens, relay_settings, set_default_relay, test_relay};
 
 pub use pairing_commands::{
     approve_join_request, cancel_link_code, create_link_code, join_room, join_sync_group,
@@ -88,10 +95,6 @@ pub use transfer::{
     grant_dropped_file, pending_file_offers, reject_file_transfer, reveal_received_file,
     start_file_send,
 };
-use transfer::{
-    cancel_all_transfers, cancel_transfers_not_in_roster, decode_file_signal,
-    fail_stale_epoch_outgoing_transfers, handle_file_signal, normalize_transfer_timeout_minutes,
-};
 #[cfg(test)]
 use transfer::{
     begin_accepting_pending_transfer, cleanup_transfer, cleanup_transfer_if_timeout_token,
@@ -100,6 +103,10 @@ use transfer::{
     remember_completed_received_file, remove_transfer_matching_sender,
     restore_accepting_pending_transfer, safe_default_file_name, take_accepting_pending_transfer,
     take_pending_for_rejection, take_transfer,
+};
+use transfer::{
+    cancel_all_transfers, cancel_transfers_not_in_roster, decode_file_signal,
+    fail_stale_epoch_outgoing_transfers, handle_file_signal, normalize_transfer_timeout_minutes,
 };
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::MediaEngine;

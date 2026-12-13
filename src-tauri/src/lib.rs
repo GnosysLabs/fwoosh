@@ -164,6 +164,19 @@ pub fn run() {
                     .assign_legacy_group(active_group_id)
                     .expect("failed to migrate legacy clip history");
             }
+            commands::register_relay_tokens(&loaded_settings);
+            if let Some(active_group_id) = loaded_settings.active_sync_group_id.as_deref() {
+                if let Some(relay) = loaded_settings
+                    .sync_groups
+                    .iter()
+                    .find(|group| group.id == active_group_id)
+                    .and_then(|group| group.relay.as_ref())
+                {
+                    if let Ok(mut base) = state.ntfy_base.try_lock() {
+                        *base = relay.url.clone();
+                    }
+                }
+            }
             if let Ok(mut settings) = state.settings.try_lock() {
                 *settings = loaded_settings;
             }
@@ -279,6 +292,9 @@ pub fn run() {
             commands::sync_groups::rename_device,
             commands::sync_groups::network_settings,
             commands::sync_groups::set_network_settings,
+            commands::relay_settings::relay_settings,
+            commands::relay_settings::set_default_relay,
+            commands::relay_settings::test_relay,
             commands::sync_groups::room_state,
             commands::sync_groups::roster_devices,
             commands::sync_groups::revoke_device,

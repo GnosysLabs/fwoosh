@@ -160,12 +160,34 @@ pub struct AppSettings {
     /// active in the UI.
     #[serde(default)]
     pub default_sync_group_id: Option<String>,
+    /// Relay used for groups created on this device. `None` is the public
+    /// ntfy.sh relay. Existing groups keep the relay they were made on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_relay: Option<RelayConfig>,
+    /// The person has answered the first-launch relay question (or already
+    /// had groups before custom relays existed).
+    #[serde(default)]
+    pub relay_choice_made: bool,
+}
+
+/// A self-hosted ntfy relay. Every device in a Sync Group must use the same one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayConfig {
+    /// Normalized https base, e.g. `https://ntfy.example.com`.
+    pub url: String,
+    /// Optional ntfy access token for private servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SyncGroupConfig {
     pub id: String,
     pub name: String,
+    /// The group's relay. `None` is the public ntfy.sh relay (and what every
+    /// group made before custom relays used).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayConfig>,
 }
 
 impl Default for AppSettings {
@@ -177,6 +199,8 @@ impl Default for AppSettings {
             sync_groups: Vec::new(),
             active_sync_group_id: None,
             default_sync_group_id: None,
+            default_relay: None,
+            relay_choice_made: false,
         }
     }
 }
@@ -189,6 +213,8 @@ pub struct SyncGroupDto {
     pub is_default: bool,
     pub connected: bool,
     pub member_count: usize,
+    /// Short form of the group's relay, e.g. `ntfy.sh`.
+    pub relay: String,
 }
 
 #[derive(Serialize)]
@@ -205,6 +231,9 @@ pub struct PairingCodeDto {
     pub invite_id: String,
     pub network_id: String,
     pub expires_at: u64,
+    /// The group's relay in short form when it isn't ntfy.sh. The new device
+    /// needs it, so `code` then ends in `@<relay>`.
+    pub relay: Option<String>,
 }
 
 /// Handle for the background task answering a shown link code.

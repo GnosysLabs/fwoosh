@@ -259,11 +259,15 @@ fn spawn_relay_message_pump<'a>(
     app: tauri::AppHandle,
     topic: String,
     track_primary_status: bool,
+    base_override: Option<String>,
 ) -> std::pin::Pin<
     Box<dyn std::future::Future<Output = tokio::sync::oneshot::Sender<()>> + Send + 'a>,
 > {
     Box::pin(async move {
-        let base = state.ntfy_base.lock().await.clone();
+        let base = match base_override {
+            Some(base) => base,
+            None => state.ntfy_base.lock().await.clone(),
+        };
         let since = state
             .last_msg_ids
             .lock()
@@ -383,7 +387,7 @@ pub async fn start_subscriber(state: &Arc<AppState>, app: tauri::AppHandle, topi
         let _ = tx.send(());
     }
 
-    let shutdown_tx = spawn_relay_message_pump(state, app, topic.to_string(), true).await;
+    let shutdown_tx = spawn_relay_message_pump(state, app, topic.to_string(), true, None).await;
     *state.subscriber_shutdown.lock().await = Some(shutdown_tx);
 
     // A member that reached this topic without its secret (it missed the
@@ -404,9 +408,21 @@ pub(super) async fn start_auxiliary_subscriber(
     key: String,
     topic: String,
 ) {
+    start_auxiliary_subscriber_on(state, app, key, topic, None).await;
+}
+
+/// Like `start_auxiliary_subscriber`, but on a specific relay (an invitation
+/// for a group that isn't active may live on a different relay).
+pub(super) async fn start_auxiliary_subscriber_on(
+    state: &Arc<AppState>,
+    app: tauri::AppHandle,
+    key: String,
+    topic: String,
+    base: Option<String>,
+) {
     stop_auxiliary_subscriber(state, &key).await;
 
-    let shutdown_tx = spawn_relay_message_pump(state, app, topic, false).await;
+    let shutdown_tx = spawn_relay_message_pump(state, app, topic, false, base).await;
     state
         .auxiliary_subscriber_shutdowns
         .lock()
@@ -472,11 +488,16 @@ pub async fn start_invitation_subscribers(state: &Arc<AppState>, app: tauri::App
         {
             continue;
         }
-        start_auxiliary_subscriber(
+        let base = relay_base(&group_relay(
+            &*state.settings.lock().await,
+            &invite.network_id,
+        ));
+        start_auxiliary_subscriber_on(
             state,
             app.clone(),
             key.clone(),
             crate::pairing::rendezvous_topic(&invite.secret),
+            Some(base),
         )
         .await;
         if let Some(expires_at) = invite.expires_at {
