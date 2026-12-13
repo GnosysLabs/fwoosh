@@ -192,6 +192,79 @@ pub(super) fn normalize_stun_servers(input: Vec<String>) -> Result<Vec<String>, 
     Ok(out)
 }
 
+const MAX_TURN_URLS: usize = 4;
+const MAX_TURN_FIELD_LEN: usize = 512;
+
+/// Validates the optional TURN server. No URLs means no TURN server. An
+/// empty or missing credential keeps the saved one, so the UI never has to
+/// read the password back.
+pub(crate) fn normalize_turn_server(
+    urls: Vec<String>,
+    username: String,
+    credential: Option<String>,
+    saved: Option<&TurnServerConfig>,
+) -> Result<Option<TurnServerConfig>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in urls {
+        let value = raw.trim().trim_end_matches('/').to_string();
+        if value.is_empty() {
+            continue;
+        }
+        let lower = value.to_ascii_lowercase();
+        if lower.starts_with("turns:") {
+            return Err(
+                "turns: (TLS) isn't supported yet. Use a turn: URL over UDP, usually port 3478."
+                    .to_string(),
+            );
+        }
+        if !lower.starts_with("turn:") {
+            return Err("TURN server URLs must start with turn:".to_string());
+        }
+        if lower.contains("transport=tcp") {
+            return Err("TURN over TCP isn't supported yet. Use UDP (the default).".to_string());
+        }
+        if value.len() > MAX_TURN_FIELD_LEN || value.contains('@') || value.contains(' ') {
+            return Err("invalid TURN server URL".to_string());
+        }
+        ::webrtc::ice::url::Url::parse_url(&value)
+            .map_err(|e| format!("invalid TURN server URL {value}: {e}"))?;
+        if !out
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&value))
+        {
+            out.push(value);
+        }
+    }
+    if out.is_empty() {
+        return Ok(None);
+    }
+    if out.len() > MAX_TURN_URLS {
+        return Err(format!("at most {MAX_TURN_URLS} TURN URLs are supported"));
+    }
+    let username = username.trim().to_string();
+    if username.is_empty() {
+        return Err("TURN username is required".to_string());
+    }
+    if username.len() > MAX_TURN_FIELD_LEN {
+        return Err("TURN username is too long".to_string());
+    }
+    let credential = match credential.filter(|c| !c.is_empty()) {
+        Some(c) => c,
+        None => saved
+            .map(|t| t.credential.clone())
+            .filter(|c| !c.is_empty())
+            .ok_or_else(|| "TURN password is required".to_string())?,
+    };
+    if credential.len() > MAX_TURN_FIELD_LEN {
+        return Err("TURN password is too long".to_string());
+    }
+    Ok(Some(TurnServerConfig {
+        urls: out,
+        username,
+        credential,
+    }))
+}
+
 #[tauri::command]
 pub async fn suggest_device_label(state: State<'_, Arc<AppState>>) -> Result<String, String> {
     Ok(configured_device_label(state.inner()).await)
@@ -202,8 +275,12 @@ pub async fn network_settings(
     state: State<'_, Arc<AppState>>,
 ) -> Result<NetworkSettingsDto, String> {
     let settings = state.settings.lock().await.clone();
+    let turn = settings.turn_server.as_ref();
     Ok(NetworkSettingsDto {
-        stun_servers: settings.stun_servers,
+        stun_servers: settings.stun_servers.clone(),
+        turn_urls: turn.map(|t| t.urls.clone()).unwrap_or_default(),
+        turn_username: turn.map(|t| t.username.clone()).unwrap_or_default(),
+        turn_credential_saved: turn.is_some_and(|t| !t.credential.is_empty()),
         transfer_timeout_minutes: settings.transfer_timeout_minutes,
     })
 }
@@ -213,13 +290,23 @@ pub async fn set_network_settings(
     state: State<'_, Arc<AppState>>,
     stun_servers: Vec<String>,
     transfer_timeout_minutes: u64,
+    turn_urls: Option<Vec<String>>,
+    turn_username: Option<String>,
+    turn_credential: Option<String>,
 ) -> Result<(), String> {
     let normalized_stun_servers = normalize_stun_servers(stun_servers)?;
     let normalized_timeout = normalize_transfer_timeout_minutes(transfer_timeout_minutes)?;
     {
         let mut settings = state.settings.lock().await;
+        let turn_server = normalize_turn_server(
+            turn_urls.unwrap_or_default(),
+            turn_username.unwrap_or_default(),
+            turn_credential,
+            settings.turn_server.as_ref(),
+        )?;
         settings.stun_servers = normalized_stun_servers;
         settings.transfer_timeout_minutes = normalized_timeout;
+        settings.turn_server = turn_server;
     }
     persist_settings(state.inner()).await
 }

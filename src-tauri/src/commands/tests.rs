@@ -1659,3 +1659,94 @@ fn a_full_batch_of_topic_keys_fits_in_one_relay_body() {
             <= ntfy::MAX_BODY_BYTES
     );
 }
+
+#[test]
+fn turn_server_validation_and_saved_password() {
+    // No URLs means no TURN server, even if other fields are filled.
+    assert_eq!(
+        sync_groups::normalize_turn_server(vec![" ".into()], "u".into(), Some("p".into()), None).unwrap(),
+        None
+    );
+    let turn = sync_groups::normalize_turn_server(
+        vec![
+            "turn:turn.example.com:3478".into(),
+            "turn:turn.example.com:3478".into(),
+        ],
+        " alice ".into(),
+        Some("secret".into()),
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(turn.urls, vec!["turn:turn.example.com:3478"]);
+    assert_eq!(turn.username, "alice");
+    assert_eq!(turn.credential, "secret");
+
+    // A blank password keeps the saved one.
+    let kept = sync_groups::normalize_turn_server(
+        vec!["turn:turn.example.com".into()],
+        "alice".into(),
+        Some(String::new()),
+        Some(&turn),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(kept.credential, "secret");
+
+    assert!(sync_groups::normalize_turn_server(vec!["turn:x.example".into()], "a".into(), None, None).is_err());
+    assert!(sync_groups::normalize_turn_server(
+        vec!["turn:x.example".into()],
+        "".into(),
+        Some("p".into()),
+        None
+    )
+    .is_err());
+    assert!(sync_groups::normalize_turn_server(
+        vec!["turns:x.example:5349".into()],
+        "a".into(),
+        Some("p".into()),
+        None
+    )
+    .is_err());
+    assert!(sync_groups::normalize_turn_server(
+        vec!["turn:x.example?transport=tcp".into()],
+        "a".into(),
+        Some("p".into()),
+        None
+    )
+    .is_err());
+    assert!(sync_groups::normalize_turn_server(
+        vec!["stun:x.example".into()],
+        "a".into(),
+        Some("p".into()),
+        None
+    )
+    .is_err());
+}
+
+#[test]
+fn ice_servers_include_turn_only_when_set() {
+    let stun = vec!["stun:stun.example.com:3478".to_string()];
+    let only_stun = transfer::ice_servers(stun.clone(), None).unwrap();
+    assert_eq!(only_stun.len(), 1);
+    let with_turn = transfer::ice_servers(
+        stun,
+        Some(TurnServerConfig {
+            urls: vec!["turn:turn.example.com:3478".into()],
+            username: "alice".into(),
+            credential: "secret".into(),
+        }),
+    )
+    .unwrap();
+    assert_eq!(with_turn.len(), 2);
+    assert_eq!(with_turn[1].username, "alice");
+    assert_eq!(with_turn[1].credential, "secret");
+}
+
+#[test]
+fn old_settings_without_turn_still_load() {
+    let settings: AppSettings =
+        serde_json::from_str(r#"{"device_label":null,"stun_servers":["stun:example.com:3478"]}"#)
+            .unwrap();
+    assert!(settings.turn_server.is_none());
+}

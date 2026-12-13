@@ -32,8 +32,9 @@ pub(super) fn candidate_types_from_sdp(sdp: &str) -> Vec<String> {
 
 pub(crate) async fn diagnose_ice_candidates(
     stun_servers: Vec<String>,
+    turn_server: Option<TurnServerConfig>,
 ) -> Result<IceCandidateDiagnostics, String> {
-    let peer = new_peer_connection(stun_servers).await?;
+    let peer = new_peer_connection(stun_servers, turn_server).await?;
     peer.create_data_channel("fwoosh-connectivity-diagnostic", None)
         .await
         .map_err(|e| e.to_string())?;
@@ -86,8 +87,9 @@ fn mark_transfer_activity(last_activity: &Arc<AtomicU64>) {
 
 pub(crate) async fn new_peer_connection(
     stun_servers: Vec<String>,
+    turn_server: Option<TurnServerConfig>,
 ) -> Result<Arc<RTCPeerConnection>, String> {
-    let servers = normalize_stun_servers(stun_servers)?;
+    let ice_servers = ice_servers(stun_servers, turn_server)?;
     let mut media = MediaEngine::default();
     media.register_default_codecs().map_err(|e| e.to_string())?;
     let mut registry = Registry::new();
@@ -98,16 +100,36 @@ pub(crate) async fn new_peer_connection(
         .with_setting_engine(file_setting_engine())
         .build();
     let config = RTCConfiguration {
-        ice_servers: vec![RTCIceServer {
-            urls: servers,
-            ..Default::default()
-        }],
+        ice_servers,
         ..Default::default()
     };
     api.new_peer_connection(config)
         .await
         .map(Arc::new)
         .map_err(|e| e.to_string())
+}
+
+/// ICE server list: the STUN servers, plus the person's own TURN server when
+/// one is set. ICE prefers direct (host/srflx) paths, so the TURN relay is
+/// only used when no direct path works.
+pub(crate) fn ice_servers(
+    stun_servers: Vec<String>,
+    turn_server: Option<TurnServerConfig>,
+) -> Result<Vec<RTCIceServer>, String> {
+    let mut servers = vec![RTCIceServer {
+        urls: normalize_stun_servers(stun_servers)?,
+        ..Default::default()
+    }];
+    if let Some(turn) = turn_server {
+        if !turn.urls.is_empty() {
+            servers.push(RTCIceServer {
+                urls: turn.urls,
+                username: turn.username,
+                credential: turn.credential,
+            });
+        }
+    }
+    Ok(servers)
 }
 
 /// SCTP receive window for file transfers. The webrtc-rs default (1 MiB)
