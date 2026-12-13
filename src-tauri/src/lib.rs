@@ -182,7 +182,8 @@ pub fn run() {
                 let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
                 let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
                 let _tray = TrayIconBuilder::new()
-                    .icon(app.default_window_icon().unwrap().clone())
+                    // Bare arrows mark: reads better than the app tile at tray size.
+                    .icon(tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?)
                     .menu(&menu)
                     // Let the click handler below open the popup; keep the menu
                     // accessible with a secondary click.
