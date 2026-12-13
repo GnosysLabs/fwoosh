@@ -88,11 +88,6 @@ pub fn run() {
     #[cfg(desktop)]
     let builder = builder.plugin(
         tauri_plugin_global_shortcut::Builder::new()
-            .with_shortcut(Shortcut::new(
-                Some(Modifiers::SHIFT | Modifiers::CONTROL),
-                Code::KeyV,
-            ))
-            .expect("invalid shortcut")
             .with_handler(move |app, _shortcut, event| {
                 if event.state == ShortcutState::Pressed {
                     toggle_popup(app);
@@ -105,6 +100,20 @@ pub fn run() {
 
     builder
         .setup(|app| {
+            // Register the popup hotkey here rather than in the plugin
+            // builder: if another app (or another Fwoosh install) already
+            // holds Ctrl+Shift+V, keep running without it instead of
+            // failing to start. The tray icon still opens the popup.
+            #[cfg(desktop)]
+            {
+                use tauri_plugin_global_shortcut::GlobalShortcutExt;
+                let shortcut =
+                    Shortcut::new(Some(Modifiers::SHIFT | Modifiers::CONTROL), Code::KeyV);
+                if let Err(err) = app.global_shortcut().register(shortcut) {
+                    eprintln!("Ctrl+Shift+V is unavailable, continuing without it: {err}");
+                }
+            }
+
             // --- Load device keypairs + history DB key ---
             // Set the file-fallback dir for tests or explicit development
             // opt-in. Normal runs fail closed if OS credential storage fails.
