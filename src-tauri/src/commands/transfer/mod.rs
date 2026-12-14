@@ -540,11 +540,7 @@ pub async fn start_file_send(
     peer.set_local_description(offer)
         .await
         .map_err(|e| e.to_string())?;
-    let _ = tokio::time::timeout(
-        std::time::Duration::from_secs(ICE_GATHER_TIMEOUT_SECS),
-        gather_complete.recv(),
-    )
-    .await;
+    wait_for_ice_candidates(&peer, &mut gather_complete).await;
     let local = peer
         .local_description()
         .await
@@ -923,11 +919,7 @@ pub async fn accept_file_transfer(
             .insert(session_id.clone(), TransferRecord::PendingIncoming(pending));
         return Err(e.to_string());
     }
-    let _ = tokio::time::timeout(
-        std::time::Duration::from_secs(ICE_GATHER_TIMEOUT_SECS),
-        gather_complete.recv(),
-    )
-    .await;
+    wait_for_ice_candidates(&peer, &mut gather_complete).await;
     let Some(local) = peer.local_description().await else {
         let _ = peer.close().await;
         state
