@@ -104,6 +104,12 @@ try {
   $priConfig = Join-Path $artifactRoot "priconfig.xml"
   & $makePri createconfig /cf $priConfig /dq en-US /pv 10.0.0 /o
   if ($LASTEXITCODE -ne 0) { throw "MakePri createconfig failed." }
+  # Keep every scale in one resources.pri: split resources.scale-*.pri files
+  # only load from a bundle, not a single MSIX.
+  [xml]$pri = Get-Content -Raw -LiteralPath $priConfig
+  $packaging = $pri.SelectSingleNode("/resources/packaging")
+  if ($packaging) { [void]$packaging.ParentNode.RemoveChild($packaging) }
+  $pri.Save($priConfig)
   & $makePri new /pr $stagingRoot /cf $priConfig /mn $manifestPath /of (Join-Path $stagingRoot "resources.pri") /o
   if ($LASTEXITCODE -ne 0) { throw "MakePri failed." }
 
