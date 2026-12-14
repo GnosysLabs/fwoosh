@@ -1,6 +1,6 @@
 {
   "name": "fwoosh",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Fwoosh quantum-safe encrypted clipboard sync",
   "type": "module",
   "scripts": {

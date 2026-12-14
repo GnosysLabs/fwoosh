@@ -6,6 +6,11 @@ This project uses SemVer. Release tags should use the form `vX.Y.Z`.
 
 ## Unreleased
 
+## 0.2.2
+
+- Fix the Windows taskbar icon sitting on a colored square: the Store package
+  now ships unplated taskbar icons, plus sharper tile and Store logos.
+
 ## 0.2.1
 
 - New app icon: the arrows mark on an Aurora glass tile.
