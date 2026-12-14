@@ -43,10 +43,37 @@ fn relay_only(label: &str, sdp: &str) {
     );
 }
 
+/// Prints when each candidate, ICE state and connection state arrives, in
+/// ms since `t0`, so slow setup can be traced to a phase.
+fn trace_timings(label: &'static str, peer: &Arc<RTCPeerConnection>, t0: Instant) {
+    peer.on_ice_candidate(Box::new(move |c| {
+        if let Some(c) = c {
+            println!("[{:>6} ms] {label}: candidate {} {}:{}", t0.elapsed().as_millis(), c.typ, c.protocol, c.port);
+        }
+        Box::pin(async {})
+    }));
+    peer.on_ice_gathering_state_change(Box::new(move |s| {
+        println!("[{:>6} ms] {label}: gathering {s}", t0.elapsed().as_millis());
+        Box::pin(async {})
+    }));
+    peer.on_ice_connection_state_change(Box::new(move |s| {
+        println!("[{:>6} ms] {label}: ICE {s}", t0.elapsed().as_millis());
+        Box::pin(async {})
+    }));
+    peer.on_peer_connection_state_change(Box::new(move |s| {
+        println!("[{:>6} ms] {label}: connection {s}", t0.elapsed().as_millis());
+        Box::pin(async {})
+    }));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a live TURN server; see module docs"]
 async fn turn_relay_only_transfer() {
     // The app installs this at startup; DTLS panics without it.
+    // Set RUST_LOG (for example webrtc_ice=debug) for library logs.
+    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
+        .is_test(true)
+        .try_init();
     let _ = rustls::crypto::ring::default_provider().install_default();
     let urls = env("FWOOSH_TEST_TURN_URLS")
         .split(',')
@@ -71,6 +98,8 @@ async fn turn_relay_only_transfer() {
     let receiver = new_peer_connection_with_policy(stun, Some(turn), true)
         .await
         .unwrap();
+    trace_timings("sender", &sender, started);
+    trace_timings("receiver", &receiver, started);
 
     // Receiver: hash everything that arrives and report when it's complete.
     let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<(usize, Vec<u8>)>(1);
@@ -130,7 +159,11 @@ async fn turn_relay_only_transfer() {
         .get_selected_candidate_pair()
         .await
         .expect("no selected candidate pair");
-    println!("selected pair: {pair}");
+    println!(
+        "selected pair: {:?} {}:{} <-> {:?} {}:{}",
+        pair.local.typ, pair.local.address, pair.local.port,
+        pair.remote.typ, pair.remote.address, pair.remote.port
+    );
     assert_eq!(pair.local.typ, RTCIceCandidateType::Relay);
     assert_eq!(pair.remote.typ, RTCIceCandidateType::Relay);
 
