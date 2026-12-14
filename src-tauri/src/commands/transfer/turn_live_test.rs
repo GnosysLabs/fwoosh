@@ -22,13 +22,6 @@ fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"))
 }
 
-async fn gather(peer: &Arc<RTCPeerConnection>) -> RTCSessionDescription {
-    let mut done = peer.gathering_complete_promise().await;
-    tokio::time::timeout(Duration::from_secs(ICE_GATHER_TIMEOUT_SECS), done.recv())
-        .await
-        .expect("ICE gathering did not finish");
-    peer.local_description().await.expect("no local description")
-}
 
 fn relay_only(label: &str, sdp: &str) {
     let types = candidate_types_from_sdp(sdp);
@@ -134,16 +127,17 @@ async fn turn_relay_only_transfer() {
     let offer = sender.create_offer(None).await.unwrap();
     let mut gather_offer = sender.gathering_complete_promise().await;
     sender.set_local_description(offer).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(ICE_GATHER_TIMEOUT_SECS), gather_offer.recv())
-        .await
-        .expect("sender ICE gathering did not finish");
+    // Same wait the app uses before sending its offer/answer.
+    wait_for_ice_candidates(&sender, &mut gather_offer).await;
     let offer = sender.local_description().await.unwrap();
     relay_only("sender", &offer.sdp);
 
     receiver.set_remote_description(offer).await.unwrap();
     let answer = receiver.create_answer(None).await.unwrap();
+    let mut gather_answer = receiver.gathering_complete_promise().await;
     receiver.set_local_description(answer).await.unwrap();
-    let answer = gather(&receiver).await;
+    wait_for_ice_candidates(&receiver, &mut gather_answer).await;
+    let answer = receiver.local_description().await.unwrap();
     relay_only("receiver", &answer.sdp);
     sender.set_remote_description(answer).await.unwrap();
 

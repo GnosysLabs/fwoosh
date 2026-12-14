@@ -82,6 +82,51 @@ pub(crate) async fn diagnose_ice_candidates(
     })
 }
 
+/// After the first TURN relay candidate appears, how long to keep waiting
+/// for the rest. A TURN URL that never answers (seen with Cloudflare's UDP
+/// port 443) otherwise holds every transfer for its ~8 s allocation timeout,
+/// even though a working relay candidate was ready long before.
+pub(crate) const RELAY_CANDIDATE_GRACE_MS: u64 = 1000;
+
+/// Waits for ICE gathering after `set_local_description`, without blocking
+/// on a slow TURN server: gathering finishes, or ICE_GATHER_TIMEOUT_SECS
+/// passes, or RELAY_CANDIDATE_GRACE_MS passes after the first relay
+/// candidate. Host and server-reflexive candidates arrive before relay ones,
+/// so they are already in the SDP by then. Without a TURN server there are
+/// no relay candidates and this is the plain wait for gathering.
+pub(crate) async fn wait_for_ice_candidates(
+    peer: &Arc<RTCPeerConnection>,
+    gather_complete: &mut tokio::sync::mpsc::Receiver<()>,
+) {
+    let started = std::time::Instant::now();
+    let deadline = std::time::Duration::from_secs(ICE_GATHER_TIMEOUT_SECS);
+    let grace = std::time::Duration::from_millis(RELAY_CANDIDATE_GRACE_MS);
+    let mut relay_seen_at: Option<std::time::Instant> = None;
+    loop {
+        tokio::select! {
+            _ = gather_complete.recv() => return,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+        }
+        if started.elapsed() >= deadline {
+            return;
+        }
+        match relay_seen_at {
+            Some(seen) if seen.elapsed() >= grace => return,
+            Some(_) => {}
+            None => {
+                let has_relay = peer.local_description().await.is_some_and(|local| {
+                    candidate_types_from_sdp(&local.sdp)
+                        .iter()
+                        .any(|kind| kind == "relay")
+                });
+                if has_relay {
+                    relay_seen_at = Some(std::time::Instant::now());
+                }
+            }
+        }
+    }
+}
+
 fn mark_transfer_activity(last_activity: &Arc<AtomicU64>) {
     last_activity.store(now_unix(), Ordering::Relaxed);
 }
