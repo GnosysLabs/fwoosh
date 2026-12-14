@@ -4,6 +4,8 @@ use super::*;
 use tauri_plugin_fs::{FilePath, FsExt, OpenOptions};
 
 mod webrtc;
+#[cfg(test)]
+mod turn_live_test;
 
 // Opening a file URL with the filesystem plugin starts access to its iOS
 // security-scoped resource. Keep a small guard next to that descriptor so

@@ -3,6 +3,7 @@
 use super::*;
 use tauri_plugin_fs::{FsExt, OpenOptions};
 use ::webrtc::api::setting_engine::SettingEngine;
+use ::webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy;
 
 pub(crate) struct IceCandidateDiagnostics {
     pub(crate) gathering_complete: bool,
@@ -89,6 +90,16 @@ pub(crate) async fn new_peer_connection(
     stun_servers: Vec<String>,
     turn_server: Option<TurnServerConfig>,
 ) -> Result<Arc<RTCPeerConnection>, String> {
+    new_peer_connection_with_policy(stun_servers, turn_server, false).await
+}
+
+/// `relay_only` limits ICE to TURN relay candidates. The app never sets it;
+/// the live TURN test uses it to prove a relay path works on its own.
+pub(crate) async fn new_peer_connection_with_policy(
+    stun_servers: Vec<String>,
+    turn_server: Option<TurnServerConfig>,
+    relay_only: bool,
+) -> Result<Arc<RTCPeerConnection>, String> {
     let ice_servers = ice_servers(stun_servers, turn_server)?;
     let mut media = MediaEngine::default();
     media.register_default_codecs().map_err(|e| e.to_string())?;
@@ -101,6 +112,11 @@ pub(crate) async fn new_peer_connection(
         .build();
     let config = RTCConfiguration {
         ice_servers,
+        ice_transport_policy: if relay_only {
+            RTCIceTransportPolicy::Relay
+        } else {
+            RTCIceTransportPolicy::All
+        },
         ..Default::default()
     };
     api.new_peer_connection(config)
