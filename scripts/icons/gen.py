@@ -63,3 +63,20 @@ wm = Image.open(R + "/static/fwoosh_wordmark.webp").convert("RGBA")
 ww = 760; wm = wm.resize((ww, int(ww*wm.size[1]/wm.size[0])), Image.LANCZOS)
 poster.alpha_composite(wm, ((W-ww)//2, 640+mk.size[1]+150))
 poster.convert("RGB").save(f"{ST}/poster-2x3-1440x2160.png")
+
+# MSIX assets with resource qualifiers (resolved through resources.pri, built
+# by makepri in scripts/build-windows-msix.ps1). Without the altform-unplated
+# targetsize variants, Windows draws the taskbar icon on an accent-color plate.
+M = I + "/msix"
+os.makedirs(M, exist_ok=True)
+for f in os.listdir(M):
+    if f.endswith(".png"): os.remove(f"{M}/{f}")
+scales = {"100": 1, "125": 1.25, "150": 1.5, "200": 2, "400": 4}
+for name, base in [("Square44x44Logo", 44), ("Square150x150Logo", 150), ("StoreLogo", 50)]:
+    for q, k in scales.items():
+        pick(int(round(base * k))).save(f"{M}/{name}.scale-{q}.png") if base != 44 else \
+            rs(small, int(round(base * k))).save(f"{M}/{name}.scale-{q}.png")
+for s in [16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 256]:
+    rs(small if s <= 64 else full, s).save(f"{M}/Square44x44Logo.targetsize-{s}.png")
+    for alt in ["altform-unplated", "altform-lightunplated"]:
+        rs(BARE, s).save(f"{M}/Square44x44Logo.targetsize-{s}_{alt}.png")

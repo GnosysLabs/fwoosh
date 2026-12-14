@@ -70,9 +70,9 @@ try {
   Copy-Item -LiteralPath $legalDocuments -Destination $legalRoot
 
   $iconRoot = Join-Path $repoRoot "src-tauri\icons"
-  foreach ($icon in @("StoreLogo.png", "Square44x44Logo.png", "Square150x150Logo.png", "Square310x310Logo.png")) {
-    Copy-Item -LiteralPath (Join-Path $iconRoot $icon) -Destination $assetsRoot
-  }
+  # Scale/targetsize-qualified logos (incl. unplated taskbar icons); resolved
+  # through resources.pri, which is generated below.
+  Copy-Item -Path (Join-Path $iconRoot "msix\*.png") -Destination $assetsRoot
 
   [xml]$manifest = Get-Content -Raw (Join-Path $repoRoot "src-tauri\msix\AppxManifest.template.xml")
   $namespace = New-Object System.Xml.XmlNamespaceManager($manifest.NameTable)
@@ -96,6 +96,16 @@ try {
     Sort-Object { [version]$_.Directory.Parent.Name } -Descending |
     Select-Object -First 1 -ExpandProperty FullName
   if (-not $makeAppx) { throw "makeappx.exe was not found. Install the Windows SDK." }
+
+  # Index the qualified assets into resources.pri. Without it Windows can't
+  # find the altform-unplated icons and plates the taskbar icon in the accent color.
+  $makePri = Join-Path (Split-Path $makeAppx) "makepri.exe"
+  if (-not (Test-Path -LiteralPath $makePri)) { throw "makepri.exe was not found next to makeappx.exe." }
+  $priConfig = Join-Path $artifactRoot "priconfig.xml"
+  & $makePri createconfig /cf $priConfig /dq en-US /pv 10.0.0 /o
+  if ($LASTEXITCODE -ne 0) { throw "MakePri createconfig failed." }
+  & $makePri new /pr $stagingRoot /cf $priConfig /mn $manifestPath /of (Join-Path $stagingRoot "resources.pri") /o
+  if ($LASTEXITCODE -ne 0) { throw "MakePri failed." }
 
   $msixPath = Join-Path $artifactRoot "Fwoosh_$($packageJson.version)_x64.msix"
   if (Test-Path -LiteralPath $msixPath) { Remove-Item -LiteralPath $msixPath -Force }
