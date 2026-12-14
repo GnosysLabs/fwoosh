@@ -6,6 +6,15 @@ This project uses SemVer. Release tags should use the form `vX.Y.Z`.
 
 ## Unreleased
 
+## 0.2.1
+
+- New app icon: the arrows mark on an Aurora glass tile.
+- Add an optional self-hosted TURN server (Settings → Advanced) so file
+  transfers can get through networks that block direct connections. A slow
+  or unreachable TURN address no longer holds transfers up (relay setup went
+  from about 18 seconds to about 4).
+- Keep starting when Ctrl+Shift+V is already taken by another app.
+- Declutter Settings with short labels, ? tooltips and roomier spacing.
 - Use your own ntfy server. First launch asks whether to use the public
   ntfy.sh relay or a self-hosted one (with an optional access token), and
   Settings → Advanced can change it for new groups. Each Sync Group remembers
