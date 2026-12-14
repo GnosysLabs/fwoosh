@@ -46,6 +46,8 @@ fn relay_only(label: &str, sdp: &str) {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a live TURN server; see module docs"]
 async fn turn_relay_only_transfer() {
+    // The app installs this at startup; DTLS panics without it.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let urls = env("FWOOSH_TEST_TURN_URLS")
         .split(',')
         .map(str::to_string)
