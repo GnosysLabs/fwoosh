@@ -18,6 +18,7 @@ use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305, XNonce,
 };
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -122,6 +123,21 @@ impl HistoryStore {
                 nonce       BLOB NOT NULL,
                 ciphertext  BLOB NOT NULL,
                 PRIMARY KEY (group_id, kind, label)
+            );
+
+            CREATE TABLE IF NOT EXISTS device_sync (
+                group_id        TEXT NOT NULL,
+                device_id       BLOB NOT NULL,
+                confirmed_epoch INTEGER NOT NULL DEFAULT 0,
+                last_rename_ts  INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (group_id, device_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS topic_moves (
+                group_id    TEXT NOT NULL,
+                epoch       INTEGER NOT NULL,
+                last_sent   INTEGER NOT NULL,
+                PRIMARY KEY (group_id, epoch)
             );",
         )?;
         Self::ensure_clip_msg_id_column(&conn)?;
@@ -431,6 +447,108 @@ impl HistoryStore {
             "DELETE FROM group_secrets WHERE group_id = ?1",
             params![group_id],
         )?)
+    }
+
+    /// Admin: `device` has shown that it follows the group at `epoch`.
+    pub fn confirm_device_epoch(
+        &self,
+        group_id: &str,
+        device: &Ed25519PubKey,
+        epoch: u64,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO device_sync (group_id, device_id, confirmed_epoch) VALUES (?1, ?2, ?3)
+             ON CONFLICT(group_id, device_id) DO UPDATE
+                SET confirmed_epoch = MAX(confirmed_epoch, excluded.confirmed_epoch)",
+            params![group_id, &device.0[..], epoch as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Admin: the newest epoch each device in the group has confirmed.
+    pub fn confirmed_epochs(
+        &self,
+        group_id: &str,
+    ) -> Result<HashMap<Ed25519PubKey, u64>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT device_id, confirmed_epoch FROM device_sync WHERE group_id = ?1")?;
+        let rows = stmt.query_map(params![group_id], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (id, epoch) = row?;
+            let id: [u8; 32] = id
+                .try_into()
+                .map_err(|_| StoreError::BadRow("device id length"))?;
+            out.insert(Ed25519PubKey(id), epoch as u64);
+        }
+        Ok(out)
+    }
+
+    /// Admin: record a rename request's timestamp. Returns false, changing
+    /// nothing, unless it is newer than every earlier one from this device.
+    pub fn advance_rename_ts(
+        &self,
+        group_id: &str,
+        device: &Ed25519PubKey,
+        ts: u64,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "INSERT INTO device_sync (group_id, device_id, last_rename_ts) VALUES (?1, ?2, ?3)
+             ON CONFLICT(group_id, device_id) DO UPDATE
+                SET last_rename_ts = excluded.last_rename_ts
+                WHERE excluded.last_rename_ts > last_rename_ts",
+            params![group_id, &device.0[..], ts as i64],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Admin: when the topic move made at `epoch` was last sent, if ever.
+    pub fn topic_move_sent_at(
+        &self,
+        group_id: &str,
+        epoch: u64,
+    ) -> Result<Option<u64>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT last_sent FROM topic_moves WHERE group_id = ?1 AND epoch = ?2",
+                params![group_id, epoch as i64],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .map(|ts| ts as u64))
+    }
+
+    pub fn mark_topic_move_sent(
+        &self,
+        group_id: &str,
+        epoch: u64,
+        ts: u64,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO topic_moves (group_id, epoch, last_sent) VALUES (?1, ?2, ?3)",
+            params![group_id, epoch as i64, ts as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_group_sync_state(&self, group_id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM device_sync WHERE group_id = ?1",
+            params![group_id],
+        )?;
+        conn.execute(
+            "DELETE FROM topic_moves WHERE group_id = ?1",
+            params![group_id],
+        )?;
+        Ok(())
     }
 
     /// Return the relay message id for a local history row, if it has one.

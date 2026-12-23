@@ -173,7 +173,7 @@ pub(super) fn build_topic_key_messages(
     group_id: &str,
     recipients: &VerifiedRoster,
     key_topic: &str,
-    only: Option<&crypto::Ed25519PubKey>,
+    only: Option<&[crypto::Ed25519PubKey]>,
 ) -> Result<Vec<TopicKeyMessage>, String> {
     let admin = &state.device.signing_pub;
     if &recipients.entry.admin_id != admin {
@@ -186,7 +186,7 @@ pub(super) fn build_topic_key_messages(
         .devices
         .iter()
         .map(|device| &device.signing_pub)
-        .filter(|id| *id != admin && only.is_none_or(|only| only == *id))
+        .filter(|id| *id != admin && only.is_none_or(|only| only.contains(id)))
         .map(|id| {
             pq::seal_rekey(
                 &pq::pairwise_key(&master, id),
@@ -213,7 +213,7 @@ pub(super) async fn publish_topic_keys(
     recipients: &VerifiedRoster,
     key_topic: &str,
     publish_topic: &str,
-    only: Option<&crypto::Ed25519PubKey>,
+    only: Option<&[crypto::Ed25519PubKey]>,
 ) -> Result<(), String> {
     let messages = build_topic_key_messages(state, group_id, recipients, key_topic, only)?;
     let base = state.ntfy_base.lock().await.clone();
@@ -326,7 +326,7 @@ pub(super) fn sign_topic_key_request(
     msg
 }
 
-fn verify_topic_key_request_sig(msg: &TopicKeyRequestMessage) -> Result<(), String> {
+pub(super) fn verify_topic_key_request_sig(msg: &TopicKeyRequestMessage) -> Result<(), String> {
     let vk = VerifyingKey::from_bytes(&msg.requester_id.0)
         .map_err(|_| "bad key requester key".to_string())?;
     let sig = Signature::from_slice(&msg.signature)
@@ -439,7 +439,7 @@ pub(super) async fn handle_topic_key_request(
         &verified,
         &topic,
         &topic,
-        Some(&request.requester_id),
+        Some(std::slice::from_ref(&request.requester_id)),
     )
     .await
     {

@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod crypto;
+pub mod fsutil;
 pub mod keychain;
 pub mod link;
 pub mod network;
@@ -196,6 +197,7 @@ pub fn run() {
             // It reconnects through the normal relay catch-up path without a
             // push provider or a second backend.
             restart_relay_subscribers(app.handle());
+            tauri::async_runtime::spawn(commands::run_move_resender(state.clone()));
 
             #[cfg(all(desktop, not(target_os = "macos")))]
             {

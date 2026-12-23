@@ -469,7 +469,9 @@ pub async fn approve_join_request(
         return Err("invitation is expired or revoked".to_string());
     }
 
+    let membership = state.membership.lock().await;
     let verified = require_admin_roster(state.inner(), "approve join requests").await?;
+    let before = verified.clone();
     let existing_identity = verified
         .entry
         .devices
@@ -501,9 +503,10 @@ pub async fn approve_join_request(
         persist_sync_group_roster_checked(state.inner(), &pending.network_id, &next.entry).await?;
     require_pending_group_active(state.inner(), &pending, "approving").await?;
     *state.roster.lock().await = Some(next.clone());
+    drop(membership);
     if roster_changed {
         cancel_transfers_not_in_roster(&state, &app, &next).await;
-        broadcast_roster(&state, &next.entry, next.topic()).await;
+        catch_up::publish_roster_update(state.inner(), &before, &next.entry).await;
     }
 
     let roster_chain = std::fs::read(&roster_path)

@@ -1213,7 +1213,7 @@ async fn stale_epoch_sender_triggers_roster_chain_push_and_flags_stale_send() {
             .last_roster_sync_broadcast
             .lock()
             .await
-            .get(topic)
+            .get(&(topic.to_string(), bob_state.device.signing_pub.clone()))
             .map(|(from_ep, _)| *from_ep),
         Some(1)
     );
@@ -1571,7 +1571,7 @@ async fn a_member_that_missed_the_rekey_fails_closed_and_asks_for_the_key() {
         KEY_TEST_GROUP,
         &verified,
         "new-topic",
-        Some(&request.requester_id),
+        Some(std::slice::from_ref(&request.requester_id)),
     )
     .unwrap();
     assert_eq!(answer.len(), 1);
@@ -1749,4 +1749,396 @@ fn old_settings_without_turn_still_load() {
         serde_json::from_str(r#"{"device_label":null,"stun_servers":["stun:example.com:3478"]}"#)
             .unwrap();
     assert!(settings.turn_server.is_none());
+}
+
+// ---------------------------------------------------------------------------
+//  Membership changes: removals, renames, and devices that were left behind
+// ---------------------------------------------------------------------------
+
+/// Give a keyed state its roster chain on disk, as the running app has it.
+async fn persist_chain(state: &Arc<AppState>, dir: &Path, chain: &[roster::RosterEntry]) {
+    std::fs::create_dir_all(dir).unwrap();
+    *state.groups_dir.lock().await = Some(dir.to_path_buf());
+    for entry in chain {
+        let path = sync_groups::persist_sync_group_roster_checked(state, KEY_TEST_GROUP, entry)
+            .await
+            .unwrap();
+        *state.roster_path.lock().await = Some(path);
+    }
+}
+
+struct RemovalFixture {
+    f: RekeyFixture,
+    /// Epochs 0..=2, before the removal.
+    chain: Vec<roster::RosterEntry>,
+    _dir: tempfile::TempDir,
+}
+
+async fn removal_fixture() -> RemovalFixture {
+    let f = rekey_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut chain = vec![f.before.entry.clone()];
+    // Rebuild the first two epochs from the fixture's keys: signatures are
+    // deterministic, so they chain up to the same third one.
+    let label = |id: &crypto::Ed25519PubKey| {
+        f.before
+            .entry
+            .devices
+            .iter()
+            .find(|d| &d.signing_pub == id)
+            .unwrap()
+            .clone()
+    };
+    let e0 = roster::sign_and_chain(
+        &f.admin.device,
+        roster::build_genesis(&f.admin.device, "Admin", "old-topic"),
+        None,
+    )
+    .unwrap();
+    let e1 = roster::sign_and_chain(
+        &f.admin.device,
+        roster::build_add_device(&e0, label(&f.bob.device.signing_pub)),
+        Some(&e0),
+    )
+    .unwrap();
+    chain.insert(0, e1);
+    chain.insert(0, e0);
+    persist_chain(&f.admin, &dir.path().join("admin"), &chain).await;
+    persist_chain(&f.bob, &dir.path().join("bob"), &chain).await;
+    RemovalFixture {
+        f,
+        chain,
+        _dir: dir,
+    }
+}
+
+async fn deliver(state: &Arc<AppState>, topic: &str, messages: &[WireMessage]) {
+    let runtime = TestRelayRuntime::default();
+    for (index, wire) in messages.iter().enumerate() {
+        relay::process_relay_message_with(
+            state,
+            &runtime,
+            topic,
+            wire_relay_msg(&format!("w{index}"), wire),
+        )
+        .await;
+    }
+}
+
+async fn position(state: &Arc<AppState>) -> (u64, String) {
+    let guard = state.roster.lock().await;
+    let verified = guard.as_ref().unwrap();
+    (verified.epoch(), verified.topic().to_string())
+}
+
+async fn remove_old_phone(r: &RemovalFixture) -> catch_up::RetiredTopic {
+    sync_groups::install_revocation(
+        &r.f.admin,
+        KEY_TEST_GROUP,
+        &r.f.removed.device.signing_pub,
+    )
+    .await
+    .unwrap();
+    catch_up::refresh_retired_topics(&r.f.admin).await;
+    let retired = r.f.admin.retired_topics.lock().await.clone();
+    assert_eq!(retired.len(), 1);
+    assert_eq!(retired[0].waiting, vec![r.f.bob.device.signing_pub.clone()]);
+    retired.into_iter().next().unwrap()
+}
+
+fn rename_wire(device: &DeviceKeypairs, topic: &str, epoch: u64, label: &str, ts: u64) -> WireMessage {
+    WireMessage::RenameDevice(sign_rename_device(
+        device,
+        topic.to_string(),
+        epoch,
+        label.to_string(),
+        ts,
+    ))
+}
+
+#[tokio::test]
+async fn a_removal_moves_the_members_and_tells_the_removed_device_nothing() {
+    let r = removal_fixture().await;
+    let item = remove_old_phone(&r).await;
+    let messages = catch_up::build_move_messages(
+        &r.f.admin,
+        KEY_TEST_GROUP,
+        &item,
+        &item.waiting,
+        &[r.f.removed.device.signing_pub.clone()],
+    )
+    .unwrap();
+
+    deliver(&r.f.bob, "old-topic", &messages).await;
+    deliver(&r.f.removed, "old-topic", &messages).await;
+    assert_eq!(position(&r.f.bob).await, position(&r.f.admin).await);
+    assert_eq!(position(&r.f.bob).await.0, 3);
+    assert_eq!(position(&r.f.removed).await, (2, "old-topic".to_string()));
+
+    // Neither the relay nor the removed device can read where they went.
+    let new_topic = item.next.topic.as_bytes();
+    for wire in &messages {
+        if !matches!(wire, WireMessage::TopicKey(_)) {
+            let bytes = postcard::to_allocvec(wire).unwrap();
+            assert!(!bytes.windows(new_topic.len()).any(|w| w == new_topic));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_forged_chunk_cannot_stop_a_removal_from_arriving() {
+    let r = removal_fixture().await;
+    let item = remove_old_phone(&r).await;
+    let messages =
+        catch_up::build_move_messages(&r.f.admin, KEY_TEST_GROUP, &item, &item.waiting, &[])
+            .unwrap();
+    let mut attacked = Vec::new();
+    for wire in messages {
+        if let WireMessage::Chunk(chunk) = &wire {
+            let mut forged = chunk.clone();
+            forged.ct = vec![0; forged.ct.len()];
+            attacked.push(WireMessage::Chunk(forged));
+        }
+        attacked.push(wire);
+    }
+    deliver(&r.f.bob, "old-topic", &attacked).await;
+    assert_eq!(position(&r.f.bob).await, position(&r.f.admin).await);
+}
+
+#[tokio::test]
+async fn repeating_a_manifest_keeps_the_chunks_that_already_arrived() {
+    let f = rekey_fixture().await;
+    let psk = group_keys::clip_psk(&f.admin, "old-topic").await.unwrap();
+    let text = (0..crypto::CHUNK_SIZE * 2)
+        .map(|i| char::from(b'a' + (i % 23) as u8))
+        .collect::<String>();
+    let sealed = crypto::seal_clip(
+        &f.admin.device,
+        &f.before.recipients(),
+        &text,
+        "old-topic",
+        2,
+        StorePolicy::History,
+        now_unix(),
+        &psk,
+    )
+    .unwrap();
+    assert_eq!(sealed.chunks.len(), 2);
+    let manifest = WireMessage::Manifest(sealed.manifest.clone());
+    deliver(
+        &f.bob,
+        "old-topic",
+        &[
+            manifest.clone(),
+            WireMessage::Chunk(sealed.chunks[0].clone()),
+            manifest,
+            WireMessage::Chunk(sealed.chunks[1].clone()),
+        ],
+    )
+    .await;
+    let stored = f.bob.store.recent_for_group(KEY_TEST_GROUP, 10).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].text, text);
+}
+
+#[tokio::test]
+async fn a_rename_cannot_fork_the_group_during_a_removal() {
+    let r = removal_fixture().await;
+    let rename = rename_wire(&r.f.bob.device, "old-topic", 2, "Bob's laptop", now_unix());
+
+    // Hold the membership lock the way a change in progress does. The rename
+    // has to wait, and then finds the group has moved on.
+    let guard = r.f.admin.membership.lock().await;
+    let admin = r.f.admin.clone();
+    let waiting = tokio::spawn(async move { deliver(&admin, "old-topic", &[rename]).await });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(position(&r.f.admin).await.0, 2);
+    let next = roster::sign_and_chain(
+        &r.f.admin.device,
+        roster::build_revoke_device(
+            &r.f.before.entry,
+            &r.f.removed.device.signing_pub,
+            "after-removal",
+        )
+        .unwrap(),
+        Some(&r.f.before.entry),
+    )
+    .unwrap();
+    *r.f.admin.roster.lock().await = Some(r.f.before.verify_next(next).unwrap());
+    drop(guard);
+    waiting.await.unwrap();
+
+    assert_eq!(
+        position(&r.f.admin).await,
+        (3, "after-removal".to_string())
+    );
+}
+
+#[tokio::test]
+async fn a_member_that_was_off_during_a_removal_is_brought_over_when_it_returns() {
+    let mut r = removal_fixture().await;
+    // Bob also missed an ordinary change just before the removal.
+    let renamed = roster::sign_and_chain(
+        &r.f.admin.device,
+        roster::build_update_device_label(
+            &r.f.before.entry,
+            &r.f.admin.device.signing_pub,
+            "Desk",
+        )
+        .unwrap(),
+        Some(&r.f.before.entry),
+    )
+    .unwrap();
+    r.chain.push(renamed.clone());
+    persist_chain(
+        &r.f.admin,
+        &r._dir.path().join("admin"),
+        std::slice::from_ref(&renamed),
+    )
+    .await;
+    *r.f.admin.roster.lock().await = Some(r.f.before.verify_next(renamed).unwrap());
+    let item = remove_old_phone(&r).await;
+
+    // Bob starts up and checks in on the topic he knows.
+    let check_in = |topic: &str, epoch| {
+        WireMessage::RosterSyncRequest(sign_roster_sync_request(
+            &r.f.bob.device,
+            topic.to_string(),
+            epoch,
+            now_unix(),
+        ))
+    };
+    deliver(&r.f.admin, "old-topic", &[check_in("old-topic", 2)]).await;
+    assert!(r
+        .f
+        .admin
+        .last_move_reply
+        .lock()
+        .await
+        .contains_key(&r.f.bob.device.signing_pub.0));
+    let answer = catch_up::build_retired_topic_answer(
+        &r.f.admin,
+        KEY_TEST_GROUP,
+        &item,
+        &r.f.bob.device.signing_pub,
+        2,
+    )
+    .await
+    .unwrap();
+    deliver(&r.f.removed, "old-topic", &answer).await;
+    assert_eq!(position(&r.f.removed).await, (2, "old-topic".to_string()));
+    deliver(&r.f.bob, "old-topic", &answer).await;
+    assert_eq!(position(&r.f.bob).await, position(&r.f.admin).await);
+    assert_eq!(position(&r.f.bob).await.0, 4);
+    assert!(group_keys::clip_psk(&r.f.bob, &item.next.topic).await.is_ok());
+
+    // Until he is heard on the new topic, the admin keeps the old one open.
+    assert_eq!(r.f.admin.retired_topics.lock().await.len(), 1);
+    let new_topic = item.next.topic.clone();
+    deliver(&r.f.admin, &new_topic, &[check_in(&new_topic, 4)]).await;
+    let still_waiting = r.f.admin.retired_topics.lock().await.clone();
+    assert!(still_waiting.iter().all(|item| item.waiting.is_empty()));
+}
+
+#[tokio::test]
+async fn a_removed_device_gets_no_answer_on_the_old_topic() {
+    let r = removal_fixture().await;
+    remove_old_phone(&r).await;
+    let removed = &r.f.removed.device;
+    deliver(
+        &r.f.admin,
+        "old-topic",
+        &[
+            WireMessage::RosterSyncRequest(sign_roster_sync_request(
+                removed,
+                "old-topic".to_string(),
+                1,
+                now_unix(),
+            )),
+            WireMessage::TopicKeyRequest(group_keys::sign_topic_key_request(
+                removed,
+                "old-topic".to_string(),
+                now_unix(),
+            )),
+            rename_wire(removed, "old-topic", 2, "Still here", now_unix()),
+        ],
+    )
+    .await;
+    assert!(r.f.admin.last_move_reply.lock().await.is_empty());
+    assert!(r.f.admin.last_topic_key_reply.lock().await.is_empty());
+    assert_eq!(position(&r.f.admin).await.0, 3);
+}
+
+#[tokio::test]
+async fn only_devices_that_were_there_for_a_move_have_to_confirm_it() {
+    let r = removal_fixture().await;
+    let phone = r.f.removed.device.signing_pub.clone();
+    let bob = r.f.bob.device.signing_pub.clone();
+    let mut chain = r.chain.clone();
+    chain.push(r.f.revoke_entry.clone());
+    // The phone is paired again after its removal: it got the new topic then.
+    chain.push(
+        roster::sign_and_chain(
+            &r.f.admin.device,
+            roster::build_add_device(
+                &r.f.revoke_entry,
+                identity(&r.f.removed.device, "Old phone"),
+            ),
+            Some(&r.f.revoke_entry),
+        )
+        .unwrap(),
+    );
+    let moves = catch_up::topic_moves(&chain, &HashMap::new());
+    assert_eq!(moves.len(), 1);
+    assert_eq!(moves[0].waiting, vec![bob.clone()]);
+
+    let confirmed = HashMap::from([(bob, 3), (phone, 0)]);
+    assert!(catch_up::topic_moves(&chain, &confirmed)[0].waiting.is_empty());
+}
+
+#[tokio::test]
+async fn an_undelivered_removal_stays_due_until_it_is_sent() {
+    let r = removal_fixture().await;
+    remove_old_phone(&r).await;
+    // The test relay address is refused, so nothing goes out.
+    assert!(catch_up::send_due_moves(&r.f.admin).await.is_err());
+    assert_eq!(
+        r.f.admin.store.topic_move_sent_at(KEY_TEST_GROUP, 3).unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_rename_request_works_once_and_never_out_of_order() {
+    let r = removal_fixture().await;
+    let now = now_unix();
+    let first = rename_wire(&r.f.bob.device, "old-topic", 2, "First", now - 10);
+    let second = rename_wire(&r.f.bob.device, "old-topic", 2, "Second", now - 5);
+    let label = || async {
+        r.f.admin
+            .roster
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .entry
+            .devices
+            .iter()
+            .find(|d| d.signing_pub == r.f.bob.device.signing_pub)
+            .unwrap()
+            .label
+            .clone()
+    };
+    deliver(&r.f.admin, "old-topic", &[first.clone(), first.clone()]).await;
+    assert_eq!(position(&r.f.admin).await.0, 3);
+    deliver(&r.f.admin, "old-topic", &[second.clone(), first, second]).await;
+    assert_eq!(position(&r.f.admin).await.0, 4);
+    assert_eq!(label().await, "Second");
+
+    // The same name again is a new request but not a change. A request from
+    // last week isn't accepted at all.
+    let same = rename_wire(&r.f.bob.device, "old-topic", 4, "Second", now);
+    let ancient = rename_wire(&r.f.bob.device, "old-topic", 2, "Old", now - 7 * 86_400);
+    deliver(&r.f.admin, "old-topic", &[same, ancient]).await;
+    assert_eq!(position(&r.f.admin).await.0, 4);
 }

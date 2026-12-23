@@ -11,11 +11,13 @@
 //!   reassemble manifests + chunks, verify, decrypt, then emit a Tauri event
 //!   the frontend listens to.
 
+mod catch_up;
 mod group_keys;
 pub mod pairing_commands;
 pub mod relay_settings;
 pub mod sync_groups;
 
+pub use catch_up::run_move_resender;
 use relay_settings::{
     apply_active_relay, group_relay, join_relay, relay_base, relay_display, sanitize_relay_config,
     share_code, split_link_code,
@@ -28,7 +30,7 @@ pub use pairing_commands::{
 };
 use pairing_commands::{persist_invitations, start_link_code};
 use sync_groups::{
-    activate_sync_group, add_sync_group_config, broadcast_roster, current_sync_group_id,
+    activate_sync_group, add_sync_group_config, current_sync_group_id,
     decode_persisted_roster_entries, detected_device_label, ensure_active_sync_group,
     ensure_expected_active_group, load_active_roster_chain_entries, load_sync_group_roster,
     normalize_stun_servers, persist_roster, persist_settings, persist_sync_group_roster_checked,

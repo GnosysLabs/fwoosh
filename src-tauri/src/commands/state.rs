@@ -9,6 +9,19 @@ pub struct AppState {
     pub store: HistoryStore,
     /// The current verified roster (None until the device joins/creates a room).
     pub roster: Mutex<Option<VerifiedRoster>>,
+    /// Held across every read-change-install of the roster (and while the
+    /// active group changes), so two membership changes can never both build
+    /// on the same epoch. Not held while publishing.
+    pub membership: Mutex<()>,
+    /// Admin side: topics the active group has left that some member may
+    /// still be on (see `catch_up`).
+    pub retired_topics: Mutex<Vec<catch_up::RetiredTopic>>,
+    /// Admin side: one round of topic-move deliveries at a time.
+    pub move_delivery: Mutex<()>,
+    /// Admin side: per-device rate limiter for answers on retired topics.
+    pub last_move_reply: Mutex<HashMap<[u8; 32], std::time::Instant>>,
+    /// Member side: the `(topic, epoch)` last announced to the group, and when.
+    pub last_check_in: Mutex<Option<((String, u64), std::time::Instant)>>,
     /// ntfy base URL (default public relay; configurable).
     pub ntfy_base: Mutex<String>,
     /// In-flight partial clips keyed by msg_id: (manifest, received chunks).
@@ -30,9 +43,10 @@ pub struct AppState {
     pub relay_status: Mutex<RelayStatusDto>,
     /// Per-topic rate limiter for outbound `RosterSyncRequest` messages.
     pub last_roster_sync_request: Mutex<HashMap<String, std::time::Instant>>,
-    /// Per-topic rate limiter for outbound roster chain catch-up broadcasts:
+    /// Per-topic, per-device rate limiter for outbound roster catch-up:
     /// stores `(lowest_requested_epoch_served, when)`.
-    pub last_roster_sync_broadcast: Mutex<HashMap<String, (u64, std::time::Instant)>>,
+    pub last_roster_sync_broadcast:
+        Mutex<HashMap<(String, crypto::Ed25519PubKey), (u64, std::time::Instant)>>,
     /// Per-topic rate limiter for outbound `TopicKeyRequest` messages.
     pub last_topic_key_request: Mutex<HashMap<String, std::time::Instant>>,
     /// Admin side: per-requester rate limiter for `TopicKey` replies.
@@ -72,15 +86,18 @@ pub struct AppState {
 pub struct PendingClip {
     pub(crate) manifest: crypto::Manifest,
     pub(crate) chunks: Vec<Option<crypto::Chunk>>,
+    /// The clip's content key, once this device could unwrap it. Chunks are
+    /// checked against it as they arrive.
+    pub(crate) content_key: Option<[u8; 32]>,
 }
 
 pub enum DeferredClipBody {
-    Chunks(Vec<Option<crypto::Chunk>>),
+    Chunks,
     Attachment(ntfy::RelayAttachment),
 }
 
 pub struct DeferredFutureClip {
-    pub(crate) manifest: crypto::Manifest,
+    pub(crate) clip: PendingClip,
     pub(crate) body: DeferredClipBody,
     pub(crate) received_at: std::time::Instant,
 }
@@ -116,6 +133,11 @@ impl AppState {
             device,
             store,
             roster: Mutex::new(None),
+            membership: Mutex::new(()),
+            retired_topics: Mutex::new(Vec::new()),
+            move_delivery: Mutex::new(()),
+            last_move_reply: Mutex::new(HashMap::new()),
+            last_check_in: Mutex::new(None),
             ntfy_base: Mutex::new(ntfy::DEFAULT_BASE.to_string()),
             pending: Mutex::new(HashMap::new()),
             deferred_future_clips: Mutex::new(HashMap::new()),
@@ -509,7 +531,8 @@ pub enum WireMessage {
     Manifest(crypto::Manifest),
     /// Tag 1: a clip chunk (references msg_id).
     Chunk(crypto::Chunk),
-    /// Tag 2: a roster epoch broadcast (signed, tamper-evident).
+    /// Tag 2: a roster epoch in the clear (signed, tamper-evident). Only
+    /// versions up to 0.2.2 send it; newer ones seal it in a clip.
     Roster(roster::RosterEntry),
     /// Tag 3: a signed request to delete a history row for a clip message.
     DeleteClip(DeleteClipMessage),
