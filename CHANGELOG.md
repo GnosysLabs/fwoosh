@@ -6,6 +6,8 @@ This project uses SemVer. Release tags should use the form `vX.Y.Z`.
 
 ## Unreleased
 
+## 0.2.3
+
 Security and reliability. Update every device in a group to get all of it.
 
 - Removing a device now reaches every other device, including ones that were
