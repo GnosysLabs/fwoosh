@@ -25,6 +25,15 @@ fn provision_member_keys(admin: &AppState, member: &AppState, group_id: &str, to
     group_keys::store_grant(member, group_id, topic, &grant).unwrap();
 }
 
+/// A relay that is refused before any connection is made, so tests never
+/// reach a real one. A group with `relay: None` uses the public ntfy.sh.
+fn offline_relay() -> Option<RelayConfig> {
+    Some(RelayConfig {
+        url: "http://offline.invalid".to_string(),
+        token: None,
+    })
+}
+
 #[tokio::test]
 async fn require_admin_roster_returns_an_owned_verified_roster() {
     let admin = DeviceKeypairs::generate();
@@ -988,7 +997,7 @@ async fn receiver_behind_by_multiple_epochs_catches_up_and_opens_deferred_clip()
         s.sync_groups.push(SyncGroupConfig {
             id: group_id.to_string(),
             name: "Personal".to_string(),
-            relay: None,
+            relay: offline_relay(),
         });
         s.active_sync_group_id = Some(group_id.to_string());
     }
@@ -1017,7 +1026,7 @@ async fn receiver_behind_by_multiple_epochs_catches_up_and_opens_deferred_clip()
         s.sync_groups.push(SyncGroupConfig {
             id: group_id.to_string(),
             name: "Personal".to_string(),
-            relay: None,
+            relay: offline_relay(),
         });
         s.active_sync_group_id = Some(group_id.to_string());
     }
@@ -1174,7 +1183,7 @@ async fn stale_epoch_sender_triggers_roster_chain_push_and_flags_stale_send() {
         s.sync_groups.push(SyncGroupConfig {
             id: group_id.to_string(),
             name: "Personal".to_string(),
-            relay: None,
+            relay: offline_relay(),
         });
         s.active_sync_group_id = Some(group_id.to_string());
     }
@@ -1316,7 +1325,7 @@ async fn keyed_state(keys: DeviceKeypairs, roster: &VerifiedRoster, db_key: u8) 
         settings.sync_groups.push(SyncGroupConfig {
             id: KEY_TEST_GROUP.to_string(),
             name: "Personal".to_string(),
-            relay: None,
+            relay: offline_relay(),
         });
         settings.active_sync_group_id = Some(KEY_TEST_GROUP.to_string());
     }
