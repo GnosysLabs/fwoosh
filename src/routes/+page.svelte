@@ -17,6 +17,7 @@
   import privacyPolicyMarkdown from "../../docs/privacy-policy.md?raw";
   import termsOfUseMarkdown from "../../docs/terms-of-use.md?raw";
   import { APP_VERSION } from "$lib/version";
+  import EdgeGlow from "$lib/EdgeGlow.svelte";
 
   type Theme = "aurora" | "light" | "onyx" | "melanzana";
   type LegalDocument = "terms" | "privacy";
@@ -119,6 +120,15 @@
   let networkDiagnostics = $state<FileTransferConnectivityDiagnosticsDto | null>(null);
   let networkDiagnosticsError = $state("");
   let isMobile = $state(false);
+  let nativeEffects = $state(false);
+  let edgeEnabled = $state(true);
+  let soundEnabled = $state(true);
+  let motionEnabled = $state(true);
+  let effectReady = $state(false);
+  let localPulse = $state<{ incoming: boolean } | null>(null);
+  let lastArrival = -Infinity;
+  let edgeError = $state(false);
+  const departed = new Set<string>();
   let scanningPairingCode = $state(false);
   let scanFeedback = $state("");
   let scanFeedbackTarget = $state<"join" | "new-group" | null>(null);
@@ -167,6 +177,48 @@
   let peerDevices = $derived(devices.filter((d) => !d.is_self));
   let isGroupAdmin = $derived(devices.some((device) => device.is_self && device.is_admin));
   let activeSyncGroup = $derived(syncGroups.find((group) => group.active) ?? null);
+  let edgeAvailable = $derived(edgeEnabled && inRoom && activeSyncGroup?.connected &&
+    !groupTransitionBusy && !pendingFile && !incomingFileOffer && !showPairing && !newSyncGroupOpen);
+
+  $effect(() => {
+    if (!effectReady) return;
+    localStorage.setItem("fwoosh-edge", String(edgeEnabled));
+    localStorage.setItem("fwoosh-sounds", String(soundEnabled));
+    localStorage.setItem("fwoosh-motion", String(motionEnabled));
+  });
+
+  $effect(() => {
+    if (!effectReady || !nativeEffects) return;
+    const group = edgeAvailable && activeSyncGroup ? {
+      id: activeSyncGroup.id,
+      name: activeSyncGroup.name,
+      show_group: syncGroups.length > 1,
+      peers: peerDevices.map(({ id, label }) => ({ id, label })),
+    } : null;
+    void invoke("configure_edge", { group }).then(() => edgeError = false, () => edgeError = true);
+  });
+
+  function transferEffect(incoming: boolean, preview = false) {
+    const sound = soundEnabled;
+    const motion = motionEnabled && !matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (!sound && !motion) return;
+    // Suppress bursts on reconnect. A preview is always an explicit request.
+    if (incoming && !preview) {
+      if (performance.now() - lastArrival < 420) return;
+      lastArrival = performance.now();
+    }
+    if (nativeEffects) {
+      void invoke("transfer_effect", { incoming, sound, motion }).catch(() => {
+        if (motion) localPulse = { incoming };
+      });
+    } else {
+      if (sound) {
+        const clip = new Audio(incoming ? "/sounds/arrival.wav" : "/sounds/departure.wav");
+        void clip.play().catch(() => {});
+      }
+      if (motion) localPulse = { incoming };
+    }
+  }
   let otherGroupDeviceCount = $derived(
     Math.max(peerDevices.length, Math.max(0, (activeSyncGroup?.member_count ?? 0) - 1))
   );
@@ -420,11 +472,15 @@
             ? "light"
             : "aurora";
     setTheme(preferredTheme);
+    edgeEnabled = localStorage.getItem("fwoosh-edge") !== "false";
+    soundEnabled = localStorage.getItem("fwoosh-sounds") !== "false";
+    motionEnabled = localStorage.getItem("fwoosh-motion") !== "false";
 
     (async () => {
       try {
         const currentPlatform = await platform();
         isMobile = currentPlatform === "android" || currentPlatform === "ios";
+        nativeEffects = currentPlatform === "windows" || currentPlatform === "macos";
       } catch {
         isMobile = false;
       }
@@ -481,6 +537,19 @@
         })
       );
       if (!isMobile) {
+        unlisteners.push(
+          await getCurrentWindow().listen<{group: string; recipient: string; file: FileDropGrantDto}>(
+            "edge-granted", ({ payload: { group, recipient, file } }) => {
+              if (!edgeAvailable || group !== activeSyncGroup?.id ||
+                  !peerDevices.some((d) => d.id === recipient) || !file.grant_id) {
+                void showMainWindow();
+                showStatus("err", "Couldn’t send. Check the group and drop the file again.");
+                return;
+              }
+              void sendFileTo({ grant_id: file.grant_id, name: file.file_name, size: file.size }, recipient, true);
+            }
+          )
+        );
         unlisteners.push(
           await getCurrentWindow().onDragDropEvent((event) => {
             const payload = event.payload as
@@ -544,6 +613,7 @@
           await refreshRecentClips();
           query = "";
           transfers = {};
+          departed.clear();
           expandedTransferIds = new Set();
           dismissedTransferIds = new Set();
           await refreshPendingFileOffers();
@@ -620,6 +690,7 @@
           failTransfer(e.payload as FileTransferProgressDto);
         })
       );
+      effectReady = true;
       await refreshPendingFileOffers();
     })();
 
@@ -920,7 +991,7 @@
     openPairingCreator();
   }
 
-  async function sendFileTo(file: DroppedFile | null, recipientId: string) {
+  async function sendFileTo(file: DroppedFile | null, recipientId: string, fromEdge = false) {
     const targetGroupId = activeSyncGroup?.id;
     if (groupTransitionBusy || !targetGroupId) return;
     sendingFile = true;
@@ -953,6 +1024,7 @@
       };
       activeView = "compose";
     } catch (e) {
+      if (fromEdge) void showMainWindow();
       showStatus("err", String(e));
     } finally {
       sendingFile = false;
@@ -1151,6 +1223,10 @@
     if (dismissedTransferIds.has(p.session_id)) return;
     const existing = transfers[p.session_id];
     if (existing && isTerminalTransfer(existing)) return;
+    if (p.status === "sending" && p.transferred > 0 && !departed.has(p.session_id)) {
+      departed.add(p.session_id);
+      transferEffect(false);
+    }
     transfers = {
       ...transfers,
       [p.session_id]: {
@@ -1174,24 +1250,21 @@
     if (!sessionId || dismissedTransferIds.has(sessionId)) return;
     const existing = transfers[sessionId];
     if (existing && isTerminalTransfer(existing)) return;
+    const direction = normalizeTransferDirection(String(payload.direction ?? existing?.direction ?? "unknown"));
+    const alreadyDeparted = departed.delete(sessionId);
+    if (direction === "incoming") transferEffect(true);
+    if (direction === "outgoing" && !alreadyDeparted) transferEffect(false);
     transfers = {
       ...transfers,
       [sessionId]: {
         session_id: sessionId,
         file_name: String(payload.file_name ?? existing?.file_name ?? "File"),
         peer_label: existing?.peer_label ?? "",
-        direction: normalizeTransferDirection(
-          String(payload.direction ?? existing?.direction ?? "unknown")
-        ),
+        direction,
         transferred: Number(payload.size ?? existing?.total ?? 0),
         total: Number(payload.size ?? existing?.total ?? 0),
         status: "complete",
-        message:
-          isMobile &&
-          normalizeTransferDirection(String(payload.direction ?? existing?.direction ?? "unknown")) ===
-            "incoming"
-            ? "Saved to selected location"
-            : "Complete",
+        message: isMobile && direction === "incoming" ? "Saved to selected location" : "Complete",
         path:
           typeof payload.path === "string" && payload.path.length > 0
             ? payload.path
@@ -1203,6 +1276,7 @@
   }
 
   function failTransfer(p: FileTransferProgressDto) {
+    departed.delete(p.session_id);
     if (incomingFileOffer?.session_id === p.session_id) incomingFileOffer = null;
     if (dismissedTransferIds.has(p.session_id)) return;
     const existing = transfers[p.session_id];
@@ -1777,6 +1851,7 @@
     clearStatus();
     try {
       await invoke("send_clip", { text, private: privateSend, networkId: targetGroupId });
+      transferEffect(false);
       showStatus("ok", privateSend ? "Sent privately" : "Sent and saved to history");
       text = "";
     } catch (e) {
@@ -1880,6 +1955,7 @@
   }
 
   async function handleIncomingClip(p: ToastInfo) {
+    if (!p.ts || Math.abs(Date.now() / 1000 - p.ts) < 30) transferEffect(true);
     showToast(p);
     if (p.desktop_attention_handled) {
       return;
@@ -2199,6 +2275,9 @@
   </div>
 {/snippet}
 
+{#if localPulse}
+  {#key localPulse}<EdgeGlow mode={localPulse.incoming ? "arrival" : "send"} />{/key}
+{/if}
 <div class="card" class:mobile={isMobile} class:file-hover={fileHover} data-tauri-drag-region={isMobile ? undefined : ""}>
   <header class="header" data-tauri-drag-region={isMobile ? undefined : ""}>
     <span class="header-brand" role="img" aria-label="Fwoosh">
@@ -2290,6 +2369,22 @@
                 aria-checked={theme === "melanzana"}
                 onclick={() => setTheme("melanzana")}>Melanzana</button
               >
+            </div>
+          </div>
+          <div class="settings-section effects">
+            {#if nativeEffects}
+              <label>Drag and Fwoosh <input type="checkbox" role="switch" bind:checked={edgeEnabled} /></label>
+              <p>{edgeError ? "Desktop strip unavailable. Drop files in Fwoosh instead." :
+                "Drag a file to the right edge of your screen, then drop it on a paired device."}</p>
+            {/if}
+            <label>Transfer sounds <input type="checkbox" role="switch" bind:checked={soundEnabled} /></label>
+            <label>Transfer glow <input type="checkbox" role="switch" bind:checked={motionEnabled} /></label>
+            <p class="motion-hint">Your system’s reduced motion setting is on.</p>
+            <div class="previews">
+              <button class="mini-action" onclick={() => transferEffect(false, true)}
+                disabled={!soundEnabled && !motionEnabled}>Try send</button>
+              <button class="mini-action" onclick={() => transferEffect(true, true)}
+                disabled={!soundEnabled && !motionEnabled}>Try arrival</button>
             </div>
           </div>
           <div class="settings-section">
@@ -9888,4 +9983,38 @@
   .card .settings-about {
     padding-top: 12px;
   }
+  .effects label, .effects .previews {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 16px;
+    cursor: pointer;
+  }
+  .effects p { font-size: 14px; line-height: 1.4; color: var(--text); }
+  .effects .motion-hint { display: none; }
+  @media (prefers-reduced-motion: reduce) {
+    .effects .motion-hint { display: block; }
+  }
+  .card .effects .mini-action { font-size: 16px; flex: 1; }
+  .effects input {
+    appearance: none;
+    width: 40px;
+    height: 24px;
+    border-radius: 14px;
+    border: 1px solid var(--line-strong);
+    background: var(--panel-raised);
+    padding: 3px;
+    cursor: pointer;
+  }
+  .effects input::before {
+    content: "";
+    display: block;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: var(--text);
+  }
+  .effects input:checked { background: var(--accent); }
+  .effects input:checked::before { transform: translateX(16px); background: #10151e; }
 </style>

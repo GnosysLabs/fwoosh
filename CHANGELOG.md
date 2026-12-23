@@ -6,6 +6,12 @@ This project uses SemVer. Release tags should use the form `vX.Y.Z`.
 
 ## Unreleased
 
+- Drag and Fwoosh on Windows and macOS. Drag one file to the right edge
+  of a display and drop it on a paired device in the active group.
+- Add original stereo sounds and a cyan-violet edge glow for sending and
+  receiving clips and files. Settings includes previews and individual
+  switches for sounds, transfer glow and the floating desktop devices.
+
 ## 0.2.2
 
 - Fix the Windows taskbar icon sitting on a colored square: the Store package

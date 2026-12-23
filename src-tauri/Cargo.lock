@@ -2031,6 +2031,9 @@ dependencies = [
  "keyring-core",
  "libc",
  "ml-kem",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
  "postcard",
  "rand 0.9.5",
  "reqwest",
@@ -2054,6 +2057,8 @@ dependencies = [
  "tokio-tungstenite",
  "webrtc",
  "whoami",
+ "windows",
+ "windows-core",
  "windows-native-keyring-store",
  "zbus-secret-service-keyring-store",
 ]
