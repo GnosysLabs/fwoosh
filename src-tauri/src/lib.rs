@@ -146,7 +146,7 @@ pub fn run() {
             if let Ok(mut sp) = state.settings_path.try_lock() {
                 *sp = Some(settings_path.clone());
             }
-            let mut loaded_settings = commands::load_settings(&settings_path);
+            let mut loaded_settings = commands::load_settings_with_secrets(&settings_path);
             if let Ok(mut invitations) = state.invitations.try_lock() {
                 *invitations = commands::load_invitations_from_keychain();
             }
@@ -166,7 +166,7 @@ pub fn run() {
                     }
                 }
             }
-            commands::save_settings(&settings_path, &loaded_settings)
+            commands::save_settings_with_secrets(&settings_path, &loaded_settings)
                 .expect("failed to persist sync group settings");
             if let Some(active_group_id) = loaded_settings.active_sync_group_id.as_deref() {
                 state
@@ -207,7 +207,9 @@ pub fn run() {
                 let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
                 let _tray = TrayIconBuilder::new()
                     // Bare arrows mark: reads better than the app tile at tray size.
-                    .icon(tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?)
+                    .icon(tauri::image::Image::from_bytes(include_bytes!(
+                        "../icons/tray.png"
+                    ))?)
                     .menu(&menu)
                     // Let the click handler below open the popup; keep the menu
                     // accessible with a secondary click.
@@ -291,6 +293,7 @@ pub fn run() {
             commands::pairing_commands::create_link_code,
             commands::pairing_commands::cancel_link_code,
             commands::pairing_commands::pending_join_requests,
+            commands::pairing_commands::device_fingerprint,
             commands::pairing_commands::approve_join_request,
             commands::pairing_commands::reject_join_request,
             commands::pairing_commands::join_room,

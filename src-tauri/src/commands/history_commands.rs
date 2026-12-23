@@ -161,8 +161,43 @@ impl From<HistoryClip> for ClipDto {
     }
 }
 
+/// Copy without leaving the text in the system's clipboard history or its
+/// cloud sync. Errors where that isn't possible.
+#[cfg(target_os = "windows")]
+fn write_private_text(text: &str) -> Result<(), arboard::Error> {
+    use arboard::SetExtWindows;
+    arboard::Clipboard::new()?
+        .set()
+        .exclude_from_history()
+        .exclude_from_cloud()
+        .exclude_from_monitoring()
+        .text(text)
+}
+
+#[cfg(target_os = "macos")]
+fn write_private_text(text: &str) -> Result<(), arboard::Error> {
+    use arboard::SetExtApple;
+    arboard::Clipboard::new()?
+        .set()
+        .exclude_from_history()
+        .text(text)
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn write_private_text(_text: &str) -> Result<(), ()> {
+    Err(())
+}
+
 /// Copy text to the system clipboard (called from frontend on click-to-copy).
+/// `private` text stays out of the clipboard history where the system allows.
 #[tauri::command]
-pub async fn copy_to_clipboard(app: tauri::AppHandle, text: String) -> Result<(), String> {
+pub async fn copy_to_clipboard(
+    app: tauri::AppHandle,
+    text: String,
+    private: Option<bool>,
+) -> Result<(), String> {
+    if private.unwrap_or(false) && write_private_text(&text).is_ok() {
+        return Ok(());
+    }
     app.clipboard().write_text(text).map_err(|e| e.to_string())
 }

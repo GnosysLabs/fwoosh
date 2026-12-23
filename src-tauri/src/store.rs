@@ -472,8 +472,8 @@ impl HistoryStore {
         group_id: &str,
     ) -> Result<HashMap<Ed25519PubKey, u64>, StoreError> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare("SELECT device_id, confirmed_epoch FROM device_sync WHERE group_id = ?1")?;
+        let mut stmt =
+            conn.prepare("SELECT device_id, confirmed_epoch FROM device_sync WHERE group_id = ?1")?;
         let rows = stmt.query_map(params![group_id], |row| {
             Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
         })?;

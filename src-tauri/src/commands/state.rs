@@ -204,7 +204,7 @@ pub struct TurnServerConfig {
     /// One or more `turn:host[:port]` URLs for the same server.
     pub urls: Vec<String>,
     pub username: String,
-    /// Stored locally in settings.json and sent only to this TURN server.
+    /// Kept in the OS keychain and sent only to this TURN server.
     pub credential: String,
 }
 
@@ -550,6 +550,15 @@ pub enum WireMessage {
     TopicKey(TopicKeyMessage),
     /// Tag 10: signed request from an active member for the topic's secret.
     TopicKeyRequest(TopicKeyRequestMessage),
+    /// Tag 11: a pairing grant too big for one message. The sealed grant is
+    /// the ntfy attachment. Understood by versions after 0.2.2.
+    PairingGrantAttachment(PairingGrantNotice),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PairingGrantNotice {
+    pub invite_id: String,
+    pub recipient_id: crypto::Ed25519PubKey,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone)]

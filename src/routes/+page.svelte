@@ -137,6 +137,7 @@
   let settingsButton = $state<HTMLButtonElement | null>(null);
   let devicesButton = $state<HTMLButtonElement | null>(null);
   let pendingJoins = $state<PendingJoinDto[]>([]);
+  let deviceFingerprint = $state("");
   let resolvingJoinId = $state("");
   let resolvingJoinAction = $state<"approve" | "reject" | "">("");
   let removingDeviceId = $state("");
@@ -273,6 +274,8 @@
     preview: string;
     text: string;
     ts?: number;
+    /** Sent with Incognito: kept out of notifications and clipboard history. */
+    private?: boolean;
     desktop_attention_handled?: boolean;
   }
   interface RelayStatusDto {
@@ -287,6 +290,8 @@
     is_self: boolean;
     is_admin: boolean;
     can_revoke: boolean;
+    /** Not heard from since a device was removed (admin only). */
+    behind: boolean;
   }
   interface SyncGroupDto {
     id: string;
@@ -393,6 +398,7 @@
   let unlisteners: Array<() => void | Promise<void>> = [];
 
   onMount(() => {
+    void invoke<string>("device_fingerprint").then((key) => (deviceFingerprint = key));
     pairingTickTimer = setInterval(() => {
       nowSeconds = Math.floor(Date.now() / 1000);
     }, 1000);
@@ -1926,7 +1932,11 @@
       if (!granted) granted = (await requestPermission()) === "granted";
       if (!granted) return;
 
-      await invoke("notify_incoming_clip", { sender: p.sender, preview: p.preview });
+      await invoke("notify_incoming_clip", {
+        sender: p.sender,
+        preview: p.preview,
+        private: p.private ?? false,
+      });
     } catch {
       /* notifications optional */
     }
@@ -1935,7 +1945,7 @@
   async function copyToastText() {
     if (!toast) return;
     try {
-      await invoke("copy_to_clipboard", { text: toast.text });
+      await invoke("copy_to_clipboard", { text: toast.text, private: toast.private ?? false });
       clearToast();
     } catch {
       /* ignore */
@@ -2069,8 +2079,18 @@
     if (!(await confirm("Remove this device from the group?"))) return;
     removingDeviceId = id;
     try {
-      await invoke("revoke_device", { deviceId: id, groupId });
+      const { delivered } = await invoke<{ delivered: boolean }>("revoke_device", {
+        deviceId: id,
+        groupId,
+      });
       await refreshRoom();
+      if (!delivered) {
+        showStatus(
+          "err",
+          "Device removed here, but the relay can’t be reached. Fwoosh will keep trying to tell your other devices.",
+          8000
+        );
+      }
     } catch (e) {
       showStatus("err", String(e));
     } finally {
@@ -2748,7 +2768,7 @@
           <p class="devices-lede">
             {activeSyncGroup.connected
               ? "Anything you send goes to every device in this group."
-              : "Waiting for the group’s admin to approve this device."}
+              : `Waiting for the group’s admin to approve this device.${deviceFingerprint ? ` The admin should see key ${deviceFingerprint}.` : ""}`}
           </p>
 
           <!-- One list: requests first, then devices, then the add row. -->
@@ -2813,6 +2833,9 @@
                       <span class="device-meta">
                         {d.is_self ? "This device" : `Key ${d.id.slice(0, 8)}`}{d.is_admin ? " · Admin" : ""}
                       </span>
+                      {#if d.behind}
+                        <span class="device-meta">Not heard from since the last removal. Open Fwoosh there, on the latest version.</span>
+                      {/if}
                     </div>
                     <div class="device-item-actions">
                       {#if d.is_self}

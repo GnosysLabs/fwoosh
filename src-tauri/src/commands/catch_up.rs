@@ -142,7 +142,12 @@ pub(super) async fn sync_retired_subscribers(state: &Arc<AppState>, app: &tauri:
         .await
         .iter()
         .filter(|item| !item.waiting.is_empty())
-        .map(|item| (format!("retired:{}", item.topic()), item.topic().to_string()))
+        .map(|item| {
+            (
+                format!("retired:{}", item.topic()),
+                item.topic().to_string(),
+            )
+        })
         .collect();
     let running: Vec<String> = state
         .auxiliary_subscriber_shutdowns
@@ -187,14 +192,24 @@ fn seal_roster_entry(
     .map_err(|e| e.to_string())
 }
 
-fn push_clip(messages: &mut Vec<WireMessage>, sealed: crypto::SealedClip) {
-    messages.push(WireMessage::Manifest(sealed.manifest));
-    messages.extend(sealed.chunks.into_iter().map(WireMessage::Chunk));
+/// A message and the relay topic it goes to.
+type Outgoing = (String, WireMessage);
+
+fn push_clip(messages: &mut Vec<Outgoing>, sealed: crypto::SealedClip) {
+    let topic = sealed.manifest.room_id.clone();
+    messages.push((topic.clone(), WireMessage::Manifest(sealed.manifest)));
+    messages.extend(
+        sealed
+            .chunks
+            .into_iter()
+            .map(|chunk| (topic.clone(), WireMessage::Chunk(chunk))),
+    );
 }
 
-/// What to publish on the old topic to bring `targets` onto the new one: the
-/// new topic's secret, wrapped per device, then the signed roster. Both are
-/// sealed to `targets` alone, because the removed device is still listening.
+/// What to publish to bring `targets` onto the new topic. The new topic's
+/// secret, wrapped per device, waits for them there. The signed roster that
+/// sends them over goes on the old topic, sealed to `targets` alone: the
+/// removed device is still listening, and mustn't learn where they went.
 /// The removed device gets its own notice first.
 pub(super) fn build_move_messages(
     state: &AppState,
@@ -202,7 +217,7 @@ pub(super) fn build_move_messages(
     item: &RetiredTopic,
     targets: &[crypto::Ed25519PubKey],
     notify_removed: &[crypto::Ed25519PubKey],
-) -> Result<Vec<WireMessage>, String> {
+) -> Result<Vec<Outgoing>, String> {
     let before = VerifiedRoster::from_entry(item.before.clone());
     let next = VerifiedRoster::from_entry(item.next.clone());
     let old_psk = group_keys::topic_secret(state, group_id, &before, before.topic())
@@ -234,19 +249,21 @@ pub(super) fn build_move_messages(
             next.topic(),
             Some(targets),
         )?;
-        messages.extend(keys.into_iter().map(WireMessage::TopicKey));
-        let sealed =
-            seal_roster_entry(state, &item.next, before.topic(), &recipients, &old_psk)?;
+        messages.extend(
+            keys.into_iter()
+                .map(|key| (next.topic().to_string(), WireMessage::TopicKey(key))),
+        );
+        let sealed = seal_roster_entry(state, &item.next, before.topic(), &recipients, &old_psk)?;
         push_clip(&mut messages, sealed);
     }
     Ok(messages)
 }
 
-async fn publish_all(base: &str, topic: &str, messages: Vec<WireMessage>) -> Result<(), String> {
-    for message in messages {
+async fn publish_all(base: &str, messages: Vec<Outgoing>) -> Result<(), String> {
+    for (topic, message) in messages {
         let mut attempt = 0;
         loop {
-            match publish_wire(base, topic, message.clone(), "membership").await {
+            match publish_wire(base, &topic, message.clone(), "membership").await {
                 Ok(()) => break,
                 Err(error) if attempt < 2 => {
                     attempt += 1;
@@ -292,9 +309,8 @@ pub(super) async fn send_due_moves(state: &Arc<AppState>) -> Result<(), String> 
                 .map(|device| device.signing_pub.clone())
                 .filter(|id| !has_device(&item.next, id))
                 .collect();
-            let sent = match build_move_messages(state, &group_id, &item, &item.waiting, &removed)
-            {
-                Ok(messages) => publish_all(&base, item.topic(), messages).await,
+            let sent = match build_move_messages(state, &group_id, &item, &item.waiting, &removed) {
+                Ok(messages) => publish_all(&base, messages).await,
                 Err(error) => Err(error),
             };
             match sent {
@@ -412,15 +428,20 @@ pub(super) async fn build_retired_topic_answer(
     item: &RetiredTopic,
     sender: &crypto::Ed25519PubKey,
     from_epoch: u64,
-) -> Result<Vec<WireMessage>, String> {
+) -> Result<Vec<Outgoing>, String> {
     let before = VerifiedRoster::from_entry(item.before.clone());
     let target = std::slice::from_ref(sender);
     // It may have reached this topic without ever getting its secret.
-    let mut messages: Vec<WireMessage> =
-        group_keys::build_topic_key_messages(state, group_id, &before, before.topic(), Some(target))?
-            .into_iter()
-            .map(WireMessage::TopicKey)
-            .collect();
+    let mut messages: Vec<Outgoing> = group_keys::build_topic_key_messages(
+        state,
+        group_id,
+        &before,
+        before.topic(),
+        Some(target),
+    )?
+    .into_iter()
+    .map(|key| (before.topic().to_string(), WireMessage::TopicKey(key)))
+    .collect();
     let psk = group_keys::topic_secret(state, group_id, &before, before.topic())
         .map_err(|e| e.to_string())?;
     let recipients = recipients_among(&item.before, target);
@@ -465,9 +486,8 @@ async fn answer_on_retired_topic(
             }
         };
     let base = state.ntfy_base.lock().await.clone();
-    let topic = item.topic().to_string();
     tokio::spawn(async move {
-        if let Err(error) = publish_all(&base, &topic, messages).await {
+        if let Err(error) = publish_all(&base, messages).await {
             eprintln!("[catch-up] could not answer a device left behind: {error}");
         }
     });
@@ -490,9 +510,13 @@ pub(super) async fn publish_roster_update(
     if recipients.is_empty() {
         return;
     }
-    if let Err(error) =
-        publish_roster_entries(state, std::slice::from_ref(entry), before.topic(), &recipients)
-            .await
+    if let Err(error) = publish_roster_entries(
+        state,
+        std::slice::from_ref(entry),
+        before.topic(),
+        &recipients,
+    )
+    .await
     {
         // Devices that miss it ask for it when they next see a newer epoch.
         eprintln!("[catch-up] could not send a membership update: {error}");
@@ -515,7 +539,7 @@ pub(super) async fn publish_roster_entries(
         );
     }
     let base = state.ntfy_base.lock().await.clone();
-    publish_all(&base, topic, messages).await
+    publish_all(&base, messages).await
 }
 
 /// Member: tell the group which roster this device is on. The admin learns

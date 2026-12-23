@@ -162,6 +162,7 @@ pub async fn test_relay(base: &str, token: Option<&str>) -> Result<RelayTestRepo
     let https_base = normalize_base(base)?;
     let token = token.map(str::trim).filter(|t| !t.is_empty());
     let client = reqwest::Client::builder()
+        .https_only(true)
         .connect_timeout(Duration::from_secs(6))
         .timeout(Duration::from_secs(12))
         .redirect(reqwest::redirect::Policy::none())
@@ -309,6 +310,8 @@ pub async fn diagnose_relay(base: &str) -> Result<u64, NtfyError> {
     let https_base = require_tls_base(base)?;
     let url = format!("{https_base}/v1/health");
     let client = reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(8))
         .build()?;
@@ -489,6 +492,22 @@ struct NtfyAttachment {
     size: Option<u64>,
 }
 
+/// Whether a payload of `len` bytes can be published as one message.
+pub fn fits_in_message(len: usize) -> bool {
+    len.div_ceil(3) * 4 <= MAX_BODY_BYTES
+}
+
+/// HTTP client for talking to a relay: TLS only, and never led elsewhere by a
+/// redirect (which would also carry the access token along).
+fn relay_client(timeout: Duration) -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(timeout)
+        .build()
+}
+
 /// Publish a single encrypted payload (manifest or one chunk) to the relay.
 ///
 /// `payload` is already-serialized bytes; we base64-encode them and POST the
@@ -522,10 +541,7 @@ pub async fn publish_with_options(
     }
     let url = format!("{https_base}/{topic}");
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(15))
-        .build()?;
+    let client = relay_client(Duration::from_secs(15))?;
 
     // POST the raw base64 string as the body (text/plain). ntfy treats the
     // request body as the message content.
@@ -563,10 +579,7 @@ pub async fn publish_attachment_with_options(
         return Err(NtfyError::TooLarge);
     }
     let url = format!("{https_base}/{topic}");
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .build()?;
+    let client = relay_client(Duration::from_secs(30))?;
     let response = client
         .execute(build_attachment_request(
             &client, &url, notice, attachment, options,
@@ -612,14 +625,7 @@ pub async fn download_attachment(
     }
     let https_base = require_tls_base(base)?;
     validate_attachment_url(&https_base, &attachment.url)?;
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        // The event URL is validated as same-origin. Do not let a relay-side
-        // redirect silently turn the subsequent request into a cross-origin
-        // fetch.
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
+    let client = relay_client(Duration::from_secs(30))?;
     let mut download = client.get(&attachment.url);
     if let Some(token) = relay_token(&https_base) {
         download = download.header("Authorization", bearer(&token));

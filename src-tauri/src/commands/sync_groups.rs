@@ -2,11 +2,27 @@
 
 use super::*;
 
+/// Read settings, falling back to the previous version if the file is damaged.
+/// A damaged file is kept as `settings.json.damaged` rather than overwritten.
 pub fn load_settings(path: &Path) -> AppSettings {
     let Ok(bytes) = std::fs::read(path) else {
         return AppSettings::default();
     };
-    match serde_json::from_slice::<AppSettings>(&bytes) {
+    if let Some(settings) = parse_settings(&bytes) {
+        return settings;
+    }
+    eprintln!("[settings] the settings file is damaged; trying the previous version");
+    let mut damaged = path.as_os_str().to_os_string();
+    damaged.push(".damaged");
+    let _ = std::fs::rename(path, damaged);
+    std::fs::read(crate::fsutil::backup_path(path))
+        .ok()
+        .and_then(|bytes| parse_settings(&bytes))
+        .unwrap_or_default()
+}
+
+fn parse_settings(bytes: &[u8]) -> Option<AppSettings> {
+    match serde_json::from_slice::<AppSettings>(bytes) {
         Ok(mut settings) => {
             if settings.stun_servers.is_empty()
                 || normalize_stun_servers(settings.stun_servers.clone()).is_err()
@@ -56,15 +72,15 @@ pub fn load_settings(path: &Path) -> AppSettings {
                 .or_else(|| settings.sync_groups.first().map(|group| group.id.clone()));
             settings.active_sync_group_id =
                 valid_active.or_else(|| settings.default_sync_group_id.clone());
-            settings
+            Some(settings)
         }
-        Err(_) => AppSettings::default(),
+        Err(_) => None,
     }
 }
 
 pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?;
-    std::fs::write(path, bytes).map_err(|e| e.to_string())
+    crate::fsutil::write_atomic_with_backup(path, &bytes).map_err(|e| e.to_string())
 }
 
 pub(super) async fn persist_settings(state: &Arc<AppState>) -> Result<(), String> {
@@ -72,7 +88,7 @@ pub(super) async fn persist_settings(state: &Arc<AppState>) -> Result<(), String
         return Ok(());
     };
     let settings = state.settings.lock().await.clone();
-    save_settings(&path, &settings)
+    save_settings_with_secrets(&path, &settings)
 }
 
 pub(super) fn sanitize_sync_group_name(name: &str) -> Result<String, String> {
@@ -130,6 +146,11 @@ pub fn prepare_sync_groups(
 }
 
 pub(super) fn sanitize_device_label(label: &str) -> Result<String, String> {
+    let label: String = label
+        .chars()
+        .filter(|c| !is_invisible_format_char(*c))
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
     let compact = label.split_whitespace().collect::<Vec<_>>().join(" ");
     let trimmed = compact.trim();
     if trimmed.is_empty() {
@@ -919,7 +940,7 @@ pub(super) async fn persist_sync_group_roster_checked(
     let groups_dir = configured_groups_dir(state).await?;
     let path = group_roster_path(&groups_dir, group_id)?;
     let bytes = build_persisted_roster_chain(&path, entry)?;
-    std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+    crate::fsutil::write_atomic(&path, &bytes).map_err(|e| e.to_string())?;
     Ok(path)
 }
 
@@ -927,7 +948,7 @@ pub(super) async fn persist_roster(state: &Arc<AppState>, entry: &roster::Roster
     if let Some(path) = state.roster_path.lock().await.clone() {
         match build_persisted_roster_chain(&path, entry) {
             Ok(bytes) => {
-                if let Err(e) = std::fs::write(&path, &bytes) {
+                if let Err(e) = crate::fsutil::write_atomic(&path, &bytes) {
                     eprintln!("failed to persist roster: {e}");
                 }
             }
@@ -1222,4 +1243,3 @@ pub(super) async fn install_revocation(
     *state.roster.lock().await = Some(next.clone());
     Ok(next)
 }
-

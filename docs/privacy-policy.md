@@ -1,6 +1,6 @@
 # Fwoosh Privacy Policy
 
-**Last updated:** July 16, 2026
+**Last updated:** December 23, 2026
 
 **Effective date:** July 16, 2026
 
@@ -45,7 +45,8 @@ The relay may be able to observe or log information such as:
 
 - IP address and connection information;
 - topic or room identifiers, which may be treated as sensitive because they help route messages;
-- connection times, message timing, message sizes, and delivery status; and
+- connection times, message timing, message sizes, and delivery status;
+- device public keys, which identify a device within a group but not its name or owner, and, if any device in the group runs version 0.2.2 or earlier, the group's device names; and
 - encrypted payloads and encrypted signaling data.
 
 Fwoosh is designed so that clip contents and file-transfer contents are encrypted before they leave your device. The relay operator can deliver and temporarily store encrypted payloads, but is not given the keys needed to decrypt supported content. End-to-end encryption does not hide all metadata and does not protect a device that is compromised or unlocked.
@@ -102,7 +103,7 @@ Fwoosh is designed with defense in depth across content encryption, sender authe
 
 **File transfer security.** File transfers stream over WebRTC data channels. Each chunk is individually encrypted with XChaCha20-Poly1305 using a per-transfer content key, with the session identifier and chunk index bound into the authenticated data. A SHA-256 checksum of the plaintext stream is sent in a final authenticated frame and verified by the receiver before the transfer is considered complete.
 
-**Known limitations.** No software, encryption system, network, or storage method is completely secure. End-to-end encryption does not hide all metadata: the relay can observe topic identifiers, timing, message sizes, and IP addresses. Fwoosh does not currently implement forward secrecy (ratcheting); device keys are stable for the current version. Anyone who can access your logged-in operating-system account, unlocked device, local files, or paired devices may be able to access information available to the App. You are responsible for securing your devices, pairing codes, relay configuration, operating-system account, and backups. Fwoosh does not promise that content will always be delivered, that metadata will be concealed, or that a compromised endpoint can be protected.
+**Known limitations.** No software, encryption system, network, or storage method is completely secure. End-to-end encryption does not hide all metadata: the relay can observe topic identifiers, device public keys, timing, message sizes, and IP addresses. Fwoosh does not currently implement forward secrecy (ratcheting); device keys are stable for the current version. Anyone who can access your logged-in operating-system account, unlocked device, local files, or paired devices may be able to access information available to the App. You are responsible for securing your devices, pairing codes, relay configuration, operating-system account, and backups. Fwoosh does not promise that content will always be delivered, that metadata will be concealed, or that a compromised endpoint can be protected.
 
 ## 7. Your choices and privacy rights
 

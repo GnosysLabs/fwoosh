@@ -61,6 +61,8 @@ whoami = "2.1.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "1.0.0", features = ["keychain"] }
+arboard = { version = "3.7", default-features = false }
+libc = "0.2"
 
 [target.'cfg(target_os = "ios")'.dependencies]
 apple-native-keyring-store = { version = "1.0.0", features = ["protected"] }
@@ -84,6 +86,7 @@ zbus-secret-service-keyring-store = { version = "1.0.0", features = ["crypto-rus
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-native-keyring-store = "1.1.0"
+arboard = { version = "3.7", default-features = false }
 
 [patch.crates-io]
 webrtc-sctp = { path = "vendor/webrtc-sctp" }

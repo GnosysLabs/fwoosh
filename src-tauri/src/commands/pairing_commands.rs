@@ -384,7 +384,7 @@ pub async fn pending_join_requests(
             invite_id: pending.request.invite_id.clone(),
             network_id: pending.network_id.clone(),
             label: pending.request.identity.label.clone(),
-            fingerprint: hex::encode(&pending.request.identity.signing_pub.0[..4]),
+            fingerprint: fingerprint(&pending.request.identity.signing_pub),
             received_at: pending.received_at,
         })
         .collect();
@@ -437,6 +437,58 @@ pub async fn reject_join_request(
     // Link-code invitations are single-use.
     remove_pairing_invitations(state.inner(), vec![pending.request.invite_id.clone()]).await?;
     Ok(())
+}
+
+/// The attachment form of a grant whose message form would be over the
+/// relay's limit, which a group reaches after a handful of changes.
+pub(super) fn split_large_grant(
+    grant: &PairingRosterGrant,
+) -> Result<Option<(PairingGrantNotice, Vec<u8>)>, String> {
+    let inline = postcard::to_allocvec(&WireMessage::PairingGrant(grant.clone()))
+        .map_err(|e| e.to_string())?;
+    if ntfy::fits_in_message(inline.len()) {
+        return Ok(None);
+    }
+    Ok(Some((
+        PairingGrantNotice {
+            invite_id: grant.invite_id.clone(),
+            recipient_id: grant.recipient_id.clone(),
+        },
+        postcard::to_allocvec(&grant.sealed).map_err(|e| e.to_string())?,
+    )))
+}
+
+async fn publish_grant(base: &str, topic: &str, grant: PairingRosterGrant) -> Result<(), String> {
+    let Some((notice, sealed)) = split_large_grant(&grant)? else {
+        return publish_wire(
+            base,
+            topic,
+            WireMessage::PairingGrant(grant),
+            "join-approved",
+        )
+        .await;
+    };
+    let notice = postcard::to_allocvec(&WireMessage::PairingGrantAttachment(notice))
+        .map_err(|e| e.to_string())?;
+    ntfy::publish_attachment_with_options(
+        base,
+        topic,
+        &notice,
+        sealed,
+        ntfy::PublishOptions::default(),
+    )
+    .await
+    .map_err(|e| format!("Could not send the group to the new device: {e}"))
+}
+
+/// The short form of this device's key, as an admin sees it on a request.
+#[tauri::command]
+pub fn device_fingerprint(state: State<'_, Arc<AppState>>) -> String {
+    fingerprint(&state.device.signing_pub)
+}
+
+fn fingerprint(id: &crypto::Ed25519PubKey) -> String {
+    hex::encode(&id.0[..4])
 }
 
 #[tauri::command]
@@ -555,13 +607,7 @@ pub async fn approve_join_request(
         sealed,
     };
     let base = state.ntfy_base.lock().await.clone();
-    publish_wire(
-        &base,
-        &pending.rendezvous_topic,
-        WireMessage::PairingGrant(grant),
-        "join-approved",
-    )
-    .await?;
+    publish_grant(&base, &pending.rendezvous_topic, grant).await?;
     mark_pairing_request_decided(state.inner(), &pending)?;
     state.pending_joins.lock().await.remove(&request_id);
     // Link-code invitations are single-use.

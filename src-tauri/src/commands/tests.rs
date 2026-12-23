@@ -902,9 +902,21 @@ fn wire_relay_msg(id: &str, wire: &WireMessage) -> ntfy::RelayMessage {
 struct TestRelayRuntime {
     resynced_epochs: std::sync::Mutex<Vec<u64>>,
     received_clips: std::sync::Mutex<Vec<(String, String)>>,
+    private_flags: std::sync::Mutex<Vec<bool>>,
+    removals: std::sync::Mutex<usize>,
 }
 
 impl relay::RelayRuntime for TestRelayRuntime {
+    fn on_group_removal<'a>(
+        &'a self,
+        _state: &'a Arc<AppState>,
+        _msg_id: [u8; 16],
+        _ts: u64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        *self.removals.lock().unwrap() += 1;
+        Box::pin(async {})
+    }
+
     fn emit_roster_resynced_after_send(&self, new_epoch: u64) {
         self.resynced_epochs.lock().unwrap().push(new_epoch);
     }
@@ -915,7 +927,9 @@ impl relay::RelayRuntime for TestRelayRuntime {
         _clip_preview: String,
         text: String,
         _ts: u64,
+        private: bool,
     ) {
+        self.private_flags.lock().unwrap().push(private);
         self.received_clips
             .lock()
             .unwrap()
@@ -1664,7 +1678,8 @@ fn a_full_batch_of_topic_keys_fits_in_one_relay_body() {
 fn turn_server_validation_and_saved_password() {
     // No URLs means no TURN server, even if other fields are filled.
     assert_eq!(
-        sync_groups::normalize_turn_server(vec![" ".into()], "u".into(), Some("p".into()), None).unwrap(),
+        sync_groups::normalize_turn_server(vec![" ".into()], "u".into(), Some("p".into()), None)
+            .unwrap(),
         None
     );
     let turn = sync_groups::normalize_turn_server(
@@ -1693,7 +1708,13 @@ fn turn_server_validation_and_saved_password() {
     .unwrap();
     assert_eq!(kept.credential, "secret");
 
-    assert!(sync_groups::normalize_turn_server(vec!["turn:x.example".into()], "a".into(), None, None).is_err());
+    assert!(sync_groups::normalize_turn_server(
+        vec!["turn:x.example".into()],
+        "a".into(),
+        None,
+        None
+    )
+    .is_err());
     assert!(sync_groups::normalize_turn_server(
         vec!["turn:x.example".into()],
         "".into(),
@@ -1825,6 +1846,22 @@ async fn deliver(state: &Arc<AppState>, topic: &str, messages: &[WireMessage]) {
     }
 }
 
+/// Deliver what the admin published, each message on its own topic, in the
+/// order a device that starts on the old topic gets to see it.
+async fn deliver_move(state: &Arc<AppState>, messages: &[(String, WireMessage)]) {
+    for old_topic_first in [true, false] {
+        let mut wires = Vec::new();
+        let mut on = String::new();
+        for (topic, wire) in messages {
+            if (topic == "old-topic") == old_topic_first {
+                on = topic.clone();
+                wires.push(wire.clone());
+            }
+        }
+        deliver(state, &on, &wires).await;
+    }
+}
+
 async fn position(state: &Arc<AppState>) -> (u64, String) {
     let guard = state.roster.lock().await;
     let verified = guard.as_ref().unwrap();
@@ -1832,13 +1869,9 @@ async fn position(state: &Arc<AppState>) -> (u64, String) {
 }
 
 async fn remove_old_phone(r: &RemovalFixture) -> catch_up::RetiredTopic {
-    sync_groups::install_revocation(
-        &r.f.admin,
-        KEY_TEST_GROUP,
-        &r.f.removed.device.signing_pub,
-    )
-    .await
-    .unwrap();
+    sync_groups::install_revocation(&r.f.admin, KEY_TEST_GROUP, &r.f.removed.device.signing_pub)
+        .await
+        .unwrap();
     catch_up::refresh_retired_topics(&r.f.admin).await;
     let retired = r.f.admin.retired_topics.lock().await.clone();
     assert_eq!(retired.len(), 1);
@@ -1846,7 +1879,13 @@ async fn remove_old_phone(r: &RemovalFixture) -> catch_up::RetiredTopic {
     retired.into_iter().next().unwrap()
 }
 
-fn rename_wire(device: &DeviceKeypairs, topic: &str, epoch: u64, label: &str, ts: u64) -> WireMessage {
+fn rename_wire(
+    device: &DeviceKeypairs,
+    topic: &str,
+    epoch: u64,
+    label: &str,
+    ts: u64,
+) -> WireMessage {
     WireMessage::RenameDevice(sign_rename_device(
         device,
         topic.to_string(),
@@ -1869,17 +1908,23 @@ async fn a_removal_moves_the_members_and_tells_the_removed_device_nothing() {
     )
     .unwrap();
 
-    deliver(&r.f.bob, "old-topic", &messages).await;
-    deliver(&r.f.removed, "old-topic", &messages).await;
+    deliver_move(&r.f.bob, &messages).await;
+    deliver_move(&r.f.removed, &messages).await;
     assert_eq!(position(&r.f.bob).await, position(&r.f.admin).await);
     assert_eq!(position(&r.f.bob).await.0, 3);
     assert_eq!(position(&r.f.removed).await, (2, "old-topic".to_string()));
 
-    // Neither the relay nor the removed device can read where they went.
+    assert!(group_keys::clip_psk(&r.f.bob, &item.next.topic)
+        .await
+        .is_ok());
+
+    // Nothing in the clear says who is in the group, and nothing on the old
+    // topic says where the group went.
     let new_topic = item.next.topic.as_bytes();
-    for wire in &messages {
-        if !matches!(wire, WireMessage::TopicKey(_)) {
-            let bytes = postcard::to_allocvec(wire).unwrap();
+    for (topic, wire) in &messages {
+        let bytes = postcard::to_allocvec(wire).unwrap();
+        assert!(!bytes.windows(9).any(|w| w == b"Old phone"));
+        if topic == "old-topic" {
             assert!(!bytes.windows(new_topic.len()).any(|w| w == new_topic));
         }
     }
@@ -1893,15 +1938,15 @@ async fn a_forged_chunk_cannot_stop_a_removal_from_arriving() {
         catch_up::build_move_messages(&r.f.admin, KEY_TEST_GROUP, &item, &item.waiting, &[])
             .unwrap();
     let mut attacked = Vec::new();
-    for wire in messages {
+    for (topic, wire) in messages {
         if let WireMessage::Chunk(chunk) = &wire {
             let mut forged = chunk.clone();
             forged.ct = vec![0; forged.ct.len()];
-            attacked.push(WireMessage::Chunk(forged));
+            attacked.push((topic.clone(), WireMessage::Chunk(forged)));
         }
-        attacked.push(wire);
+        attacked.push((topic, wire));
     }
-    deliver(&r.f.bob, "old-topic", &attacked).await;
+    deliver_move(&r.f.bob, &attacked).await;
     assert_eq!(position(&r.f.bob).await, position(&r.f.admin).await);
 }
 
@@ -1968,10 +2013,7 @@ async fn a_rename_cannot_fork_the_group_during_a_removal() {
     drop(guard);
     waiting.await.unwrap();
 
-    assert_eq!(
-        position(&r.f.admin).await,
-        (3, "after-removal".to_string())
-    );
+    assert_eq!(position(&r.f.admin).await, (3, "after-removal".to_string()));
 }
 
 #[tokio::test]
@@ -1980,12 +2022,8 @@ async fn a_member_that_was_off_during_a_removal_is_brought_over_when_it_returns(
     // Bob also missed an ordinary change just before the removal.
     let renamed = roster::sign_and_chain(
         &r.f.admin.device,
-        roster::build_update_device_label(
-            &r.f.before.entry,
-            &r.f.admin.device.signing_pub,
-            "Desk",
-        )
-        .unwrap(),
+        roster::build_update_device_label(&r.f.before.entry, &r.f.admin.device.signing_pub, "Desk")
+            .unwrap(),
         Some(&r.f.before.entry),
     )
     .unwrap();
@@ -2025,12 +2063,14 @@ async fn a_member_that_was_off_during_a_removal_is_brought_over_when_it_returns(
     )
     .await
     .unwrap();
-    deliver(&r.f.removed, "old-topic", &answer).await;
+    deliver_move(&r.f.removed, &answer).await;
     assert_eq!(position(&r.f.removed).await, (2, "old-topic".to_string()));
-    deliver(&r.f.bob, "old-topic", &answer).await;
+    deliver_move(&r.f.bob, &answer).await;
     assert_eq!(position(&r.f.bob).await, position(&r.f.admin).await);
     assert_eq!(position(&r.f.bob).await.0, 4);
-    assert!(group_keys::clip_psk(&r.f.bob, &item.next.topic).await.is_ok());
+    assert!(group_keys::clip_psk(&r.f.bob, &item.next.topic)
+        .await
+        .is_ok());
 
     // Until he is heard on the new topic, the admin keeps the old one open.
     assert_eq!(r.f.admin.retired_topics.lock().await.len(), 1);
@@ -2093,7 +2133,9 @@ async fn only_devices_that_were_there_for_a_move_have_to_confirm_it() {
     assert_eq!(moves[0].waiting, vec![bob.clone()]);
 
     let confirmed = HashMap::from([(bob, 3), (phone, 0)]);
-    assert!(catch_up::topic_moves(&chain, &confirmed)[0].waiting.is_empty());
+    assert!(catch_up::topic_moves(&chain, &confirmed)[0]
+        .waiting
+        .is_empty());
 }
 
 #[tokio::test]
@@ -2103,7 +2145,10 @@ async fn an_undelivered_removal_stays_due_until_it_is_sent() {
     // The test relay address is refused, so nothing goes out.
     assert!(catch_up::send_due_moves(&r.f.admin).await.is_err());
     assert_eq!(
-        r.f.admin.store.topic_move_sent_at(KEY_TEST_GROUP, 3).unwrap(),
+        r.f.admin
+            .store
+            .topic_move_sent_at(KEY_TEST_GROUP, 3)
+            .unwrap(),
         None
     );
 }
@@ -2141,4 +2186,147 @@ async fn a_rename_request_works_once_and_never_out_of_order() {
     let ancient = rename_wire(&r.f.bob.device, "old-topic", 2, "Old", now - 7 * 86_400);
     deliver(&r.f.admin, "old-topic", &[same, ancient]).await;
     assert_eq!(position(&r.f.admin).await.0, 4);
+}
+
+#[tokio::test]
+async fn control_words_in_an_ordinary_clip_are_only_text() {
+    let f = rekey_fixture().await;
+    let psk = group_keys::clip_psk(&f.admin, "old-topic").await.unwrap();
+    let marker = encode_group_removal_notice();
+    let runtime = TestRelayRuntime::default();
+    for policy in [StorePolicy::History, StorePolicy::Private] {
+        let sealed = crypto::seal_clip(
+            &f.admin.device,
+            &f.before.recipients(),
+            &marker,
+            "old-topic",
+            2,
+            policy,
+            now_unix(),
+            &psk,
+        )
+        .unwrap();
+        let mut wires = vec![WireMessage::Manifest(sealed.manifest)];
+        wires.extend(sealed.chunks.into_iter().map(WireMessage::Chunk));
+        for wire in &wires {
+            relay::process_relay_message_with(
+                &f.bob,
+                &runtime,
+                "old-topic",
+                wire_relay_msg("m", wire),
+            )
+            .await;
+        }
+    }
+    assert_eq!(runtime.received_clips.lock().unwrap().len(), 1);
+    assert_eq!(*runtime.private_flags.lock().unwrap(), vec![false]);
+    assert_eq!(*runtime.removals.lock().unwrap(), 1);
+
+    assert!(is_reserved_clip_text(&marker));
+    assert!(is_reserved_clip_text("fwoosh-file-signal-v1:AAAA"));
+    assert!(is_reserved_clip_text("fwoosh-roster-move-v1:AAAA"));
+    assert!(!is_reserved_clip_text("about fwoosh-roster-move-v1:"));
+}
+
+#[test]
+fn names_cannot_hide_or_reorder_their_text() {
+    assert_eq!(
+        safe_default_file_name("photo_\u{202E}gpj.exe"),
+        "photo__gpj.exe"
+    );
+    assert_eq!(safe_default_file_name("setup.exe. ."), "setup.exe");
+    assert_eq!(safe_default_file_name("..."), "fwoosh-file");
+    assert_eq!(
+        sanitize_device_label("Bob\u{202E}\u{200B}'s\u{7}phone").unwrap(),
+        "Bob's phone"
+    );
+}
+
+#[test]
+fn a_damaged_settings_file_falls_back_to_the_previous_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let mut settings = AppSettings {
+        device_label: Some("Before".to_string()),
+        ..AppSettings::default()
+    };
+    save_settings(&path, &settings).unwrap();
+    settings.device_label = Some("After".to_string());
+    save_settings(&path, &settings).unwrap();
+    std::fs::write(&path, b"{\"device_label\": \"Af").unwrap();
+    assert_eq!(load_settings(&path).device_label.as_deref(), Some("Before"));
+    assert!(dir.path().join("settings.json.damaged").exists());
+}
+
+#[test]
+fn a_grant_for_a_long_history_moves_to_an_attachment() {
+    let admin = DeviceKeypairs::generate();
+    let joining = DeviceKeypairs::generate();
+    let grant_with = |changes: usize| {
+        let mut chain = vec![roster::sign_and_chain(
+            &admin,
+            roster::build_genesis(&admin, "Admin", "topic"),
+            None,
+        )
+        .unwrap()];
+        chain.push(
+            roster::sign_and_chain(
+                &admin,
+                roster::build_add_device(&chain[0], identity(&joining, "Laptop")),
+                Some(&chain[0]),
+            )
+            .unwrap(),
+        );
+        for index in 0..changes {
+            let last = chain.last().unwrap().clone();
+            chain.push(
+                roster::sign_and_chain(
+                    &admin,
+                    roster::build_update_device_label(
+                        &last,
+                        &admin.signing_pub,
+                        &format!("Desk {index}"),
+                    )
+                    .unwrap(),
+                    Some(&last),
+                )
+                .unwrap(),
+            );
+        }
+        let payload = PairingRosterPayload {
+            network_id: network::new_id(),
+            network_name: "Personal".to_string(),
+            roster_chain: chain,
+            keys: GroupKeyGrant {
+                pairwise: [3u8; 32],
+                topic_secret: [4u8; 32],
+            },
+        };
+        PairingRosterGrant {
+            invite_id: network::new_id(),
+            recipient_id: joining.signing_pub.clone(),
+            sealed: crypto::seal_bootstrap(
+                &joining.x25519_pub,
+                b"info",
+                &[1u8; 32],
+                &postcard::to_allocvec(&payload).unwrap(),
+            )
+            .unwrap(),
+        }
+    };
+    // Short histories keep the form every version understands.
+    assert!(pairing_commands::split_large_grant(&grant_with(0))
+        .unwrap()
+        .is_none());
+    let grant = grant_with(40);
+    let (notice, sealed) = pairing_commands::split_large_grant(&grant)
+        .unwrap()
+        .expect("too large for one message");
+    assert!(sealed.len() < ntfy::MAX_ATTACHMENT_BYTES);
+    let notice = postcard::to_allocvec(&WireMessage::PairingGrantAttachment(notice)).unwrap();
+    assert!(ntfy::fits_in_message(notice.len()));
+    let sealed: crypto::BootstrapCiphertext = postcard::from_bytes(&sealed).unwrap();
+    let opened = crypto::open_bootstrap(&joining, b"info", &[1u8; 32], &sealed).unwrap();
+    let payload: PairingRosterPayload = postcard::from_bytes(&opened).unwrap();
+    assert_eq!(payload.roster_chain.len(), 42);
 }

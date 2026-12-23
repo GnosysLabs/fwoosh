@@ -13,7 +13,7 @@
 //! - Every clip pins a roster epoch; receivers reject stale/unknown epochs
 //!   (see `crypto::open_clip`).
 //!
-//! On the wire, roster entries are broadcast (encrypted) and each device caches
+//! On the wire, roster entries are sent as sealed clips and each device caches
 //! the latest verified epoch locally.
 
 use crate::crypto::{DeviceKeypairs, Ed25519PubKey, X25519PubKey};

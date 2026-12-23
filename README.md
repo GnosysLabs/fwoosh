@@ -88,7 +88,7 @@ cross-device installed-app smoke test.
 | Signed envelope crypto (`crypto.rs`) | ✅ 18 tests |
 | Roster log (`roster.rs`) | ✅ 10 tests |
 | Encrypted history (`store.rs`) | ✅ 14 tests |
-| OS keychain (`keychain.rs`) | OS keychain by default; file fallback only by explicit dev opt-in |
+| OS keychain (`keychain.rs`) | OS keychain by default; file fallback only in debug builds, by explicit opt-in |
 | ntfy transport (`ntfy.rs`) | ✅ 14 tests; custom relays with optional access tokens |
 | Post-quantum layer (`pq.rs`, `commands/group_keys.rs`) | ✅ 8 tests; ML-KEM-768 in the link-code exchange; group secrets feed HPKE PSK mode |
 | Link codes (`link.rs`) | ✅ 22 tests; SPAKE2 + ML-KEM-768, single use, 10-minute expiry, QR display/scan |
@@ -102,8 +102,8 @@ cross-device installed-app smoke test.
 ## Use your own ntfy server
 
 Fwoosh works with any self-hosted [ntfy](https://github.com/binwiederhier/ntfy)
-server. The relay only ever sees encrypted, signed blobs on random topic names,
-but running your own means the traffic never leaves infrastructure you control.
+server. The relay only ever sees encrypted, signed messages on random topic names
+(see the threat model for what that still reveals), but running your own means the traffic never leaves infrastructure you control.
 
 **Choosing it in Fwoosh**
 
@@ -166,8 +166,7 @@ ntfy token add fwoosh        # prints tk_...
 ```
 
 Paste the `tk_...` token into the **Access token** field in Fwoosh on each
-device. It's stored in Fwoosh's local settings file and only ever sent to that
-server.
+device. It's stored in the OS keychain and only ever sent to that server.
 
 See the [ntfy server docs](https://github.com/binwiederhier/ntfy/blob/main/docs/config.md)
 for TLS, reverse proxy and rate-limit options.
@@ -198,8 +197,8 @@ max-port=49200
 
 Then in Fwoosh, open **Settings → Advanced → TURN server**, enter
 `turn:turn.example.com:3478`, the username and the password, and save. Do this
-on each device that needs it. The password is stored in Fwoosh's local
-settings file and only sent to that server. **Test file transfers** in Settings
+on each device that needs it. The password is stored in the OS keychain
+and only sent to that server. **Test file transfers** in Settings
 shows whether the TURN server handed out a relay address.
 
 Fwoosh currently supports `turn:` over UDP only (not `turns:` or TCP).
@@ -221,9 +220,15 @@ Fwoosh currently supports `turn:` over UDP only (not `turns:` or TCP).
 - ✅ **Replay/roster-tamper resistance** (signed epochs, strict current-epoch
   checks, and a local seen-message cache).
 - ✅ **Revocation** (admin drops pubkey, rotates the ntfy topic, and sends the
-  new roster to remaining devices through an encrypted move message).
+  new roster to remaining devices through an encrypted move message). A device
+  that was off when it happened stays on the old topic until it hears of the
+  move, so the admin device repeats it and lists who hasn't been heard from
+  yet. What such a device sends in the meantime can still be read by the
+  removed one.
 - **Known limit: relay metadata.** The relay can observe topic URLs, timing,
-  message sizes, and IPs. The default public relay keeps ordinary encrypted
+  message sizes, IPs, and the public keys that sign and receive each message.
+  Device names are encrypted, once every device in the group runs a version
+  after 0.2.2 (older ones repeat membership updates in the clear). The default public relay keeps ordinary encrypted
   messages briefly for offline catch-up and large encrypted clip attachments
   for its attachment lifetime; Private sends request no relay caching and never
   use attachments.

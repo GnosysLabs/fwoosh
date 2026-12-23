@@ -15,7 +15,7 @@ pub fn backup_path(path: &Path) -> PathBuf {
 }
 
 /// Replace `path` so that a crash leaves either the old or the new contents,
-/// never a truncated file. The previous version stays beside it as `.bak`.
+/// never a truncated file.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = sibling(path, &format!(".tmp-{:016x}", rand::random::<u64>()));
     let written = (|| {
@@ -23,10 +23,6 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        if path.exists() {
-            // The backup is a convenience; not having one mustn't stop the save.
-            let _ = std::fs::copy(path, backup_path(path));
-        }
         std::fs::rename(&tmp, path)
     })();
     if written.is_err() {
@@ -35,15 +31,50 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     written
 }
 
-/// Delete `path` along with its backup. A missing file is fine.
-pub fn remove_with_backup(path: &Path) -> std::io::Result<()> {
-    for target in [backup_path(path), path.to_path_buf()] {
-        match std::fs::remove_file(target) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => {}
+/// `write_atomic`, keeping the previous version beside it (`backup_path`).
+pub fn write_atomic_with_backup(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if path.exists() {
+        // The backup is a convenience; not having one mustn't stop the save.
+        let _ = std::fs::copy(path, backup_path(path));
+    }
+    write_atomic(path, bytes)
+}
+
+/// Mark a received file as coming from another machine, the way a browser
+/// marks a download, so the system's own checks apply when it is opened.
+/// Best effort: some file systems can't store the mark.
+pub fn mark_as_downloaded(path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let mut stream = path.as_os_str().to_os_string();
+        stream.push(":Zone.Identifier");
+        let _ = std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let value = format!("0081;{now:08x};Fwoosh;");
+        if let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) {
+            // SAFETY: both strings are NUL-terminated, `value` is valid for
+            // the length given, and setxattr keeps none of the pointers.
+            unsafe {
+                libc::setxattr(
+                    path.as_ptr(),
+                    c"com.apple.quarantine".as_ptr(),
+                    value.as_ptr().cast(),
+                    value.len(),
+                    0,
+                    0,
+                );
+            }
         }
     }
-    Ok(())
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let _ = path;
 }
 
 #[cfg(test)]
@@ -54,15 +85,12 @@ mod tests {
     fn replaces_the_file_and_keeps_the_previous_version() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.json");
-        write_atomic(&path, b"one").unwrap();
+        write_atomic_with_backup(&path, b"one").unwrap();
         assert!(!backup_path(&path).exists());
-        write_atomic(&path, b"two").unwrap();
+        write_atomic_with_backup(&path, b"two").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"two");
         assert_eq!(std::fs::read(backup_path(&path)).unwrap(), b"one");
+        // No temporary files are left behind.
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
-
-        remove_with_backup(&path).unwrap();
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
-        remove_with_backup(&path).unwrap();
     }
 }

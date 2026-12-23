@@ -2,7 +2,7 @@
 
 use super::*;
 
-const GROUP_REMOVAL_NOTICE_MARKER: &str = "fwoosh-group-removal-v1";
+pub(super) const GROUP_REMOVAL_NOTICE_MARKER: &str = "fwoosh-group-removal-v1";
 // A fresh process has no in-memory ntfy message cursor. Ask the relay for its
 // normal cache window in that case; authenticated envelope/replay validation
 // makes duplicate cached messages safe to process. Private sends still opt out
@@ -35,6 +35,7 @@ pub(crate) trait RelayRuntime: Send + Sync {
         _clip_preview: String,
         _text: String,
         _ts: u64,
+        _private: bool,
     ) {
     }
     fn switch_subscriber(&self, _state: &Arc<AppState>, _topic: String) {}
@@ -98,7 +99,14 @@ impl RelayRuntime for tauri::AppHandle {
         let _ = self.emit("roster-resynced-after-send", new_epoch);
     }
 
-    fn on_clip_received(&self, sender_label: String, clip_preview: String, text: String, ts: u64) {
+    fn on_clip_received(
+        &self,
+        sender_label: String,
+        clip_preview: String,
+        text: String,
+        ts: u64,
+        private: bool,
+    ) {
         let mut desktop_attention_handled = false;
         #[cfg(desktop)]
         if let Some(win) = self.get_webview_window("main") {
@@ -106,8 +114,12 @@ impl RelayRuntime for tauri::AppHandle {
             let minimized = win.is_minimized().unwrap_or(false);
             let focused = win.is_focused().unwrap_or(false);
             if !visible || minimized || !focused {
-                let _ =
-                    notify_incoming_clip(self.clone(), sender_label.clone(), clip_preview.clone());
+                let _ = notify_incoming_clip(
+                    self.clone(),
+                    sender_label.clone(),
+                    clip_preview.clone(),
+                    private,
+                );
                 let _ = reveal_main_window(self);
                 desktop_attention_handled = true;
             }
@@ -122,6 +134,7 @@ impl RelayRuntime for tauri::AppHandle {
                 "preview": clip_preview,
                 "text": text,
                 "ts": ts,
+                "private": private,
                 "desktop_attention_handled": desktop_attention_handled,
             }),
         );
@@ -404,7 +417,8 @@ pub async fn start_subscriber(state: &Arc<AppState>, app: tauri::AppHandle, topi
         let _ = tx.send(());
     }
 
-    let shutdown_tx = spawn_relay_message_pump(state, app.clone(), topic.to_string(), true, None).await;
+    let shutdown_tx =
+        spawn_relay_message_pump(state, app.clone(), topic.to_string(), true, None).await;
     *state.subscriber_shutdown.lock().await = Some(shutdown_tx);
     catch_up::sync_retired_subscribers(state, &app).await;
 
@@ -829,7 +843,9 @@ async fn maybe_send_missing_roster_chain(
     from_epoch: u64,
     device: &crypto::Ed25519PubKey,
 ) {
-    if from_epoch >= verified.epoch() {
+    // The admin makes the epochs, so an old message of theirs in the relay's
+    // cache doesn't mean they are behind.
+    if from_epoch >= verified.epoch() || device == &verified.entry.admin_id {
         return;
     }
     let Some(recipient) = verified
@@ -1040,11 +1056,10 @@ pub(crate) async fn validate_roster_sync_request(
     Some((verified, req.current_epoch))
 }
 
-async fn download_and_decode_clip_attachment(
+async fn download_relay_attachment(
     state: &Arc<AppState>,
     attachment: &ntfy::RelayAttachment,
-    chunk_count: u32,
-) -> Option<Vec<crypto::Chunk>> {
+) -> Option<Vec<u8>> {
     let base = state.ntfy_base.lock().await.clone();
     let mut downloaded = None;
     for attempt in 0..3 {
@@ -1054,15 +1069,23 @@ async fn download_and_decode_clip_attachment(
                 break;
             }
             Err(error) if attempt < 2 => {
-                eprintln!("[relay] clip attachment download retry: {error}");
+                eprintln!("[relay] attachment download retry: {error}");
                 tokio::time::sleep(std::time::Duration::from_secs(1 << attempt)).await;
             }
             Err(error) => {
-                eprintln!("[relay] clip attachment download failed: {error}");
+                eprintln!("[relay] attachment download failed: {error}");
             }
         }
     }
-    let downloaded = downloaded?;
+    downloaded
+}
+
+async fn download_and_decode_clip_attachment(
+    state: &Arc<AppState>,
+    attachment: &ntfy::RelayAttachment,
+    chunk_count: u32,
+) -> Option<Vec<crypto::Chunk>> {
+    let downloaded = download_relay_attachment(state, attachment).await?;
     match decode_attachment_chunks(&downloaded, chunk_count) {
         Ok(chunks) => Some(chunks),
         Err(error) => {
@@ -1348,7 +1371,7 @@ pub(crate) async fn process_relay_message_with<R: RelayRuntime>(
                     return;
                 }
             };
-            let request =
+            let mut request =
                 match postcard::from_bytes::<crate::pairing::NetworkJoinRequest>(&plaintext) {
                     Ok(request) => request,
                     Err(_) => return,
@@ -1390,6 +1413,9 @@ pub(crate) async fn process_relay_message_with<R: RelayRuntime>(
                     return;
                 }
             }
+            // The proof covers the name as sent, so clean it up only now.
+            request.identity.label = sanitize_device_label(&request.identity.label)
+                .unwrap_or_else(|_| "New device".to_string());
             let request_id = hex::encode(request_key);
             state.pending_joins.lock().await.insert(
                 request_id.clone(),
@@ -1405,97 +1431,35 @@ pub(crate) async fn process_relay_message_with<R: RelayRuntime>(
             runtime.emit_join_requested(request_id);
         }
         WireMessage::PairingGrant(grant) => {
-            if grant.recipient_id != state.device.signing_pub {
-                return;
-            }
-            let pending = match state.pending_network_join.lock().await.clone() {
-                Some(pending)
-                    if pending.invite_id == grant.invite_id
-                        && pending.rendezvous_topic == source_topic =>
-                {
-                    pending
-                }
-                _ => return,
-            };
-            let info = pairing_bootstrap_info(&grant.invite_id, "grant");
-            let plaintext = match crypto::open_bootstrap(
-                &state.device,
-                &info,
-                &pending.bootstrap_psk,
-                &grant.sealed,
-            ) {
-                Ok(plaintext) => plaintext,
-                Err(e) => {
-                    eprintln!("[pairing] roster grant rejected: {e}");
-                    return;
-                }
-            };
-            let payload = match postcard::from_bytes::<PairingRosterPayload>(&plaintext) {
-                Ok(payload) => payload,
-                Err(_) => return,
-            };
-            let verified = match verify_persisted_roster_entries(payload.roster_chain.clone()) {
-                Ok(verified) => verified,
-                Err(e) => {
-                    eprintln!("[pairing] roster chain rejected: {e}");
-                    return;
-                }
-            };
-            if verified.entry.admin_id != pending.admin_pub
-                || !verified.is_active(&state.device.signing_pub)
-            {
-                return;
-            }
-
-            let chain = PersistedRosterChain {
-                version: 2,
-                entries: payload.roster_chain,
-            };
-            let bytes = match postcard::to_allocvec(&chain) {
-                Ok(bytes) => bytes,
-                Err(_) => return,
-            };
-            let membership = state.membership.lock().await;
-            // Switching groups or cancelling clears this.
-            if state
-                .pending_network_join
-                .lock()
-                .await
-                .as_ref()
-                .is_none_or(|current| current.invite_id != pending.invite_id)
-            {
-                return;
-            }
-            let Ok(group_id) = current_sync_group_id(state).await else {
+            handle_pairing_grant(state, runtime, source_topic, grant).await;
+        }
+        WireMessage::PairingGrantAttachment(notice) => {
+            let expected = notice.recipient_id == state.device.signing_pub
+                && state
+                    .pending_network_join
+                    .lock()
+                    .await
+                    .as_ref()
+                    .is_some_and(|pending| {
+                        pending.invite_id == notice.invite_id
+                            && pending.rendezvous_topic == source_topic
+                    });
+            let Some(attachment) = msg.attachment.as_ref().filter(|_| expected) else {
                 return;
             };
-            // Keys first: a roster without them could not send or receive.
-            if let Err(e) =
-                group_keys::store_grant(state, &group_id, verified.topic(), &payload.keys)
-            {
-                eprintln!("[pairing] {e}");
+            let Some(bytes) = download_relay_attachment(state, attachment).await else {
                 return;
-            }
-            if let Some(path) = state.roster_path.lock().await.clone() {
-                if crate::fsutil::write_atomic(&path, &bytes).is_err() {
-                    return;
-                }
-            }
-            let topic = verified.topic().to_string();
-            *state.roster.lock().await = Some(verified);
-            *state.pending_network_join.lock().await = None;
-            drop(membership);
-            if let Some(tx) = state
-                .auxiliary_subscriber_shutdowns
-                .lock()
-                .await
-                .remove(&format!("pending:{}", grant.invite_id))
-            {
-                let _ = tx.send(());
-            }
-            runtime.switch_subscriber(state, topic);
-            runtime.emit_roster_updated();
-            runtime.emit_join_approved();
+            };
+            let Ok(sealed) = postcard::from_bytes(&bytes) else {
+                eprintln!("[pairing] group attachment is malformed");
+                return;
+            };
+            let grant = PairingRosterGrant {
+                invite_id: notice.invite_id,
+                recipient_id: notice.recipient_id,
+                sealed,
+            };
+            handle_pairing_grant(state, runtime, source_topic, grant).await;
         }
         WireMessage::DeleteClip(msg) => {
             handle_delete_clip(state, runtime, msg).await;
@@ -1541,6 +1505,99 @@ pub(crate) async fn process_relay_message_with<R: RelayRuntime>(
             }
         }
     }
+}
+
+/// Joining device: open the admin's grant and take up the group it carries.
+async fn handle_pairing_grant<R: RelayRuntime>(
+    state: &Arc<AppState>,
+    runtime: &R,
+    source_topic: &str,
+    grant: PairingRosterGrant,
+) {
+    if grant.recipient_id != state.device.signing_pub {
+        return;
+    }
+    let pending = match state.pending_network_join.lock().await.clone() {
+        Some(pending)
+            if pending.invite_id == grant.invite_id && pending.rendezvous_topic == source_topic =>
+        {
+            pending
+        }
+        _ => return,
+    };
+    let info = pairing_bootstrap_info(&grant.invite_id, "grant");
+    let plaintext =
+        match crypto::open_bootstrap(&state.device, &info, &pending.bootstrap_psk, &grant.sealed) {
+            Ok(plaintext) => plaintext,
+            Err(e) => {
+                eprintln!("[pairing] roster grant rejected: {e}");
+                return;
+            }
+        };
+    let payload = match postcard::from_bytes::<PairingRosterPayload>(&plaintext) {
+        Ok(payload) => payload,
+        Err(_) => return,
+    };
+    let verified = match verify_persisted_roster_entries(payload.roster_chain.clone()) {
+        Ok(verified) => verified,
+        Err(e) => {
+            eprintln!("[pairing] roster chain rejected: {e}");
+            return;
+        }
+    };
+    if verified.entry.admin_id != pending.admin_pub
+        || !verified.is_active(&state.device.signing_pub)
+    {
+        return;
+    }
+
+    let chain = PersistedRosterChain {
+        version: 2,
+        entries: payload.roster_chain,
+    };
+    let bytes = match postcard::to_allocvec(&chain) {
+        Ok(bytes) => bytes,
+        Err(_) => return,
+    };
+    let membership = state.membership.lock().await;
+    // Switching groups or cancelling clears this.
+    if state
+        .pending_network_join
+        .lock()
+        .await
+        .as_ref()
+        .is_none_or(|current| current.invite_id != pending.invite_id)
+    {
+        return;
+    }
+    let Ok(group_id) = current_sync_group_id(state).await else {
+        return;
+    };
+    // Keys first: a roster without them could not send or receive.
+    if let Err(e) = group_keys::store_grant(state, &group_id, verified.topic(), &payload.keys) {
+        eprintln!("[pairing] {e}");
+        return;
+    }
+    if let Some(path) = state.roster_path.lock().await.clone() {
+        if crate::fsutil::write_atomic(&path, &bytes).is_err() {
+            return;
+        }
+    }
+    let topic = verified.topic().to_string();
+    *state.roster.lock().await = Some(verified);
+    *state.pending_network_join.lock().await = None;
+    drop(membership);
+    if let Some(tx) = state
+        .auxiliary_subscriber_shutdowns
+        .lock()
+        .await
+        .remove(&format!("pending:{}", grant.invite_id))
+    {
+        let _ = tx.send(());
+    }
+    runtime.switch_subscriber(state, topic);
+    runtime.emit_roster_updated();
+    runtime.emit_join_approved();
 }
 
 async fn handle_rename_device<R: RelayRuntime>(
@@ -1732,7 +1789,13 @@ async fn try_open_clip_with<R: RelayRuntime>(
 
     match opened {
         Ok(o) => {
-            match decode_group_removal_notice(&o.plaintext) {
+            // Fwoosh sends its control messages with the private policy. The
+            // same words in an ordinary clip are just text.
+            let control = match o.store_policy {
+                StorePolicy::Private => o.plaintext.as_str(),
+                StorePolicy::History => "",
+            };
+            match decode_group_removal_notice(control) {
                 Ok(true) => {
                     if o.sender_id != admin_id {
                         eprintln!("group removal notice rejected: sender is not admin");
@@ -1751,7 +1814,7 @@ async fn try_open_clip_with<R: RelayRuntime>(
                 eprintln!("clip open failed: replay cache update failed: {e}");
                 return;
             }
-            match decode_file_signal(&o.plaintext) {
+            match decode_file_signal(control) {
                 Ok(Some(signal)) => {
                     let network_id = match current_sync_group_id(state).await {
                         Ok(network_id) => network_id,
@@ -1784,7 +1847,7 @@ async fn try_open_clip_with<R: RelayRuntime>(
                     return;
                 }
             }
-            match decode_roster_move(&o.plaintext) {
+            match decode_roster_move(control) {
                 Ok(Some(entry)) => {
                     // Any member may pass on a missing epoch. The entry
                     // itself carries the admin's signature.
@@ -1822,7 +1885,13 @@ async fn try_open_clip_with<R: RelayRuntime>(
                 .filter(|label| !label.is_empty())
                 .unwrap_or_else(|| hex::encode(&o.sender_id.0[..4]));
             let clip_preview = preview(&o.plaintext);
-            runtime.on_clip_received(sender_label, clip_preview, o.plaintext, o.ts);
+            runtime.on_clip_received(
+                sender_label,
+                clip_preview,
+                o.plaintext,
+                o.ts,
+                o.store_policy == StorePolicy::Private,
+            );
         }
         Err(e) => {
             eprintln!("clip open failed: {e}");
