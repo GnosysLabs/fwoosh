@@ -8,10 +8,14 @@ use std::{
     sync::{mpsc, Arc},
     time::{Duration, Instant},
 };
+#[cfg(not(target_os = "macos"))]
+use tauri::PhysicalSize;
 use tauri::{
-    AppHandle, DragDropEvent, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl,
+    AppHandle, DragDropEvent, Emitter, Manager, Monitor, PhysicalPosition, WebviewUrl,
     WebviewWindow, WebviewWindowBuilder,
 };
+#[cfg(target_os = "macos")]
+use tauri::{LogicalPosition, LogicalSize};
 
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
 pub struct Peer {
@@ -196,7 +200,7 @@ struct Bounds {
 impl Bounds {
     // Keep a single coordinate space for the entire drag. Moving the native
     // window with the pointer would interrupt OS drag events at its ends.
-    fn edge(m: &tauri::Monitor) -> Self {
+    fn edge(m: &Monitor) -> Self {
         let pos = m.position();
         let size = m.size();
         Self {
@@ -231,11 +235,43 @@ impl Bounds {
     }
 
     fn place(self, win: &WebviewWindow, width: f64) -> tauri::Result<()> {
-        let width = (width * self.scale).round() as u32;
-        win.set_position(PhysicalPosition::new(self.right - width as i32, self.top))?;
-        win.set_size(PhysicalSize::new(width, self.height))?;
+        #[cfg(not(target_os = "macos"))]
+        {
+            let width = (width * self.scale).round() as u32;
+            win.set_position(PhysicalPosition::new(self.right - width as i32, self.top))?;
+            win.set_size(PhysicalSize::new(width, self.height))?;
+        }
+        // Points mean the same on every display. Pixels would be converted
+        // with the scale of the display the window was last on.
+        #[cfg(target_os = "macos")]
+        {
+            let right = self.right as f64 / self.scale;
+            win.set_position(LogicalPosition::new(
+                right - width,
+                self.top as f64 / self.scale,
+            ))?;
+            win.set_size(LogicalSize::new(width, self.height as f64 / self.scale))?;
+        }
         win.show()
     }
+}
+
+/// The pointer in the pixels of the display it is on, and that display.
+#[cfg(not(target_os = "macos"))]
+fn cursor(win: &WebviewWindow) -> Option<(PhysicalPosition<f64>, Monitor)> {
+    let p = win.cursor_position().ok()?;
+    let m = win.monitor_from_point(p.x, p.y).ok()??;
+    Some((p, m))
+}
+
+/// macOS looks displays up in points, but reports the pointer scaled by the
+/// primary display and each display's bounds scaled by its own.
+#[cfg(target_os = "macos")]
+fn cursor(win: &WebviewWindow) -> Option<(PhysicalPosition<f64>, Monitor)> {
+    let primary = win.primary_monitor().ok()??.scale_factor();
+    let p = win.cursor_position().ok()?.to_logical::<f64>(primary);
+    let m = win.monitor_from_point(p.x, p.y).ok()??;
+    Some((p.to_physical(m.scale_factor()), m))
 }
 
 const STRIP: f64 = 440.;
@@ -333,10 +369,7 @@ fn run(win: WebviewWindow, rx: mpsc::Receiver<Message>) {
                 if !matches!(mode, Mode::Idle | Mode::Pulse(_)) {
                     continue;
                 }
-                let Ok(p) = win.cursor_position() else {
-                    continue;
-                };
-                let Ok(Some(m)) = win.monitor_from_point(p.x, p.y) else {
+                let Some((p, m)) = cursor(&win) else {
                     continue;
                 };
                 let width = (m.size().width as f64 / m.scale_factor()).min(GLOW_WIDTH);
@@ -443,15 +476,12 @@ fn run(win: WebviewWindow, rx: mpsc::Receiver<Message>) {
                     dismiss(&win, &mut mode);
                     continue;
                 }
-                let Ok(p) = win.cursor_position() else {
+                let Some((p, m)) = cursor(&win) else {
                     dismiss(&win, &mut mode);
                     continue;
                 };
                 match mode {
                     Mode::Idle => {
-                        let Ok(Some(m)) = win.monitor_from_point(p.x, p.y) else {
-                            continue;
-                        };
                         let b = Bounds::edge(&m);
                         if !b.contains(p.x, p.y, SENSOR) {
                             travelled = true;
