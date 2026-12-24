@@ -33,6 +33,8 @@ Security and reliability. Update every device in a group to get all of it.
 - Windows: notifications from the Store version use the package's own identity.
 - Stricter checks on incoming messages, renames, file names and relay
   connections.
+- The first-launch relay screen has a clearer layout, and Continue no longer
+  slides out of view after a connection test.
 
 ## 0.2.2
 
