@@ -194,6 +194,13 @@ pub struct AppSettings {
     /// direct peer-to-peer path can't be found. `None` means STUN only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_server: Option<TurnServerConfig>,
+    /// Windows: closing Fwoosh minimizes it to the taskbar instead of hiding
+    /// it in the tray.
+    #[serde(default)]
+    pub keep_on_taskbar: bool,
+    /// Windows: the one-time "still running in the tray" tip has been shown.
+    #[serde(default)]
+    pub tray_tip_shown: bool,
 }
 
 /// A TURN server the person runs themselves (for example coturn). File bytes
@@ -240,6 +247,8 @@ impl Default for AppSettings {
             default_relay: None,
             relay_choice_made: false,
             turn_server: None,
+            keep_on_taskbar: false,
+            tray_tip_shown: false,
         }
     }
 }

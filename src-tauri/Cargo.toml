@@ -86,6 +86,9 @@ zbus-secret-service-keyring-store = { version = "1.0.0", features = ["crypto-rus
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-native-keyring-store = "1.1.0"
+tauri-plugin-single-instance = "2"
+tauri-winrt-notification = "0.8"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Storage_Packaging_Appx"] }
 arboard = { version = "3.7", default-features = false }
 
 [patch.crates-io]

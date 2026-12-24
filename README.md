@@ -380,6 +380,7 @@ src-tauri/src/
     group_keys.rs        group secret storage, delivery, and rekey on removal
     relay.rs             relay subscriptions, publishing, and wire dispatch
     history_commands.rs  clipboard-history IPC commands and DTOs
+    tray.rs              Windows close-to-tray behavior and its setting
     transfer/
       mod.rs             file-transfer commands and signaling state machine
       webrtc.rs          WebRTC channels, framing, finalization, and cleanup
