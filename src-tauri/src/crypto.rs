@@ -800,6 +800,70 @@ fn chunk_aad(room: &str, epoch: u64, sender: &[u8; 32], index: u32, count: u32) 
     a
 }
 
+/// Recover the content key a manifest wraps for this device. The caller must
+/// already have verified the manifest's signature.
+pub(crate) fn clip_content_key(
+    manifest: &Manifest,
+    me: &DeviceKeypairs,
+    psk: &[u8; 32],
+) -> Result<[u8; 32], CryptoError> {
+    let my_wrap = manifest
+        .recipients
+        .iter()
+        .find(|w| w.recipient_id == me.signing_pub)
+        .ok_or(CryptoError::NotARecipient)?;
+    unwrap_content_key(
+        my_wrap,
+        &me.x25519_secret,
+        psk,
+        &manifest.sender_id,
+        &manifest.room_id,
+        manifest.roster_epoch,
+        &manifest.msg_id,
+    )
+}
+
+fn decrypt_chunk(
+    manifest: &Manifest,
+    cipher: &XChaCha20Poly1305,
+    chunk: &Chunk,
+) -> Result<Vec<u8>, CryptoError> {
+    let aad = chunk_aad(
+        &manifest.room_id,
+        manifest.roster_epoch,
+        &manifest.sender_id.0,
+        chunk.index,
+        manifest.chunk_count,
+    );
+    cipher
+        .decrypt(
+            &XNonce::from(chunk.nonce),
+            Payload {
+                msg: &chunk.ct,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| CryptoError::Decrypt)
+}
+
+/// Whether `chunk` was encrypted for this clip. Anyone who knows the relay
+/// topic can publish something shaped like a chunk, so this is checked as
+/// each one arrives and a bad one never displaces the real one.
+pub(crate) fn chunk_is_authentic(
+    manifest: &Manifest,
+    content_key: &[u8; 32],
+    chunk: &Chunk,
+) -> bool {
+    chunk.msg_id == manifest.msg_id
+        && chunk.index < manifest.chunk_count
+        && decrypt_chunk(
+            manifest,
+            &XChaCha20Poly1305::new(&(*content_key).into()),
+            chunk,
+        )
+        .is_ok()
+}
+
 /// Result of opening a clip: recovered plaintext + metadata.
 #[derive(Debug)]
 pub struct OpenedClip {
@@ -849,21 +913,7 @@ pub fn open_clip(
     verify_manifest_sig(manifest)?;
 
     // 4. Find our wrap and unwrap the content key.
-    let my_id = &me.signing_pub;
-    let my_wrap = manifest
-        .recipients
-        .iter()
-        .find(|w| &w.recipient_id == my_id)
-        .ok_or(CryptoError::NotARecipient)?;
-    let content_key = unwrap_content_key(
-        my_wrap,
-        &me.x25519_secret,
-        psk,
-        &manifest.sender_id,
-        &manifest.room_id,
-        manifest.roster_epoch,
-        &manifest.msg_id,
-    )?;
+    let content_key = clip_content_key(manifest, me, psk)?;
 
     // 5. Validate chunk count + indices.
     if chunks.len() as u32 != manifest.chunk_count {
@@ -889,22 +939,7 @@ pub fn open_clip(
     let cipher = XChaCha20Poly1305::new(&content_key.into());
     let mut plaintext = Vec::with_capacity(manifest.declared_size as usize);
     for c in chunks {
-        let aad = chunk_aad(
-            &manifest.room_id,
-            manifest.roster_epoch,
-            &manifest.sender_id.0,
-            c.index,
-            manifest.chunk_count,
-        );
-        let pt = cipher
-            .decrypt(
-                &XNonce::from(c.nonce),
-                Payload {
-                    msg: &c.ct,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| CryptoError::Decrypt)?;
+        let pt = decrypt_chunk(manifest, &cipher, c)?;
         plaintext.extend_from_slice(&pt);
     }
     if plaintext.len() as u64 != manifest.declared_size {

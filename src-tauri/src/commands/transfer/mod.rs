@@ -3,9 +3,9 @@
 use super::*;
 use tauri_plugin_fs::{FilePath, FsExt, OpenOptions};
 
-mod webrtc;
 #[cfg(test)]
 mod turn_live_test;
+mod webrtc;
 
 // Opening a file URL with the filesystem plugin starts access to its iOS
 // security-scoped resource. Keep a small guard next to that descriptor so
@@ -54,13 +54,17 @@ pub(super) fn safe_default_file_name(file_name: &str) -> String {
         .unwrap_or(file_name);
     let mut out = String::new();
     for ch in raw_name.chars().take(MAX_FILE_NAME_CHARS) {
-        if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+        if ch.is_control()
+            || is_invisible_format_char(ch)
+            || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        {
             out.push('_');
         } else {
             out.push(ch);
         }
     }
-    let trimmed = out.trim();
+    // Windows drops trailing dots and spaces, which would change the type.
+    let trimmed = out.trim().trim_end_matches(['.', ' ']);
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         "fwoosh-file".to_string()
     } else {
@@ -353,26 +357,17 @@ pub async fn diagnose_file_transfer_connectivity(
         .is_some_and(|result| result.relay_candidates > 0);
     let mut recommendations = Vec::new();
     let (severity, summary) = if !relay_ok {
-        recommendations.push(
-            "Check your VPN, firewall, DNS or proxy settings."
-                .to_string(),
-        );
+        recommendations.push("Check your VPN, firewall, DNS or proxy settings.".to_string());
         (
             "error".to_string(),
-            "Can't reach the relay, so devices can't set up file transfers."
-                .to_string(),
+            "Can't reach the relay, so devices can't set up file transfers.".to_string(),
         )
     } else if ice.is_none() {
-        recommendations.push(
-            "Check your STUN servers, or try without a VPN."
-                .to_string(),
-        );
-        recommendations
-            .push("Try another network if it keeps failing.".to_string());
+        recommendations.push("Check your STUN servers, or try without a VPN.".to_string());
+        recommendations.push("Try another network if it keeps failing.".to_string());
         (
             "error".to_string(),
-            "The relay is fine, but the connection check couldn't run."
-                .to_string(),
+            "The relay is fine, but the connection check couldn't run.".to_string(),
         )
     } else if turn_configured && !has_relay_candidate {
         recommendations.push(
@@ -395,10 +390,7 @@ pub async fn diagnose_file_transfer_connectivity(
             "Pause your VPN or allow outbound UDP to your STUN server, then test again."
                 .to_string(),
         );
-        recommendations.push(
-            "Or try another network."
-                .to_string(),
-        );
+        recommendations.push("Or try another network.".to_string());
         (
             "error".to_string(),
             "No public route found. A VPN, firewall or strict NAT is likely blocking direct transfers."
@@ -406,9 +398,8 @@ pub async fn diagnose_file_transfer_connectivity(
         )
     } else {
         if has_relay_candidate {
-            recommendations.push(
-                "Your TURN server works, so transfers can fall back to it.".to_string(),
-            );
+            recommendations
+                .push("Your TURN server works, so transfers can fall back to it.".to_string());
         }
         (
             if ice.as_ref().is_some_and(|result| result.gathering_complete) {
@@ -421,8 +412,7 @@ pub async fn diagnose_file_transfer_connectivity(
                 "Looks good. Strict NATs and some VPNs on either end can still block transfers."
                     .to_string()
             } else {
-                "Found a public route, but the check timed out before finishing."
-                    .to_string()
+                "Found a public route, but the check timed out before finishing.".to_string()
             },
         )
     };
@@ -625,9 +615,7 @@ pub async fn start_file_send(
     })
 }
 
-pub(super) async fn collect_pending_file_offers(
-    state: &Arc<AppState>,
-) -> Vec<FileOfferDto> {
+pub(super) async fn collect_pending_file_offers(state: &Arc<AppState>) -> Vec<FileOfferDto> {
     let pending = {
         let transfers = state.file_transfers.lock().await;
         transfers
@@ -831,8 +819,7 @@ pub async fn accept_file_transfer(
         return Err(e);
     }
 
-    let pending =
-        take_accepting_pending_transfer(state.inner(), &network_id, &session_id).await?;
+    let pending = take_accepting_pending_transfer(state.inner(), &network_id, &session_id).await?;
 
     let timeout_token = new_timeout_token();
     let connected = Arc::new(AtomicBool::new(false));
@@ -1001,7 +988,10 @@ pub async fn accept_file_transfer(
             next_index: 0,
             content_key: pending.content_key,
             nonce_prefix: pending.nonce_prefix,
-            file: Some(tokio::io::BufWriter::with_capacity(FILE_IO_BUFFER_BYTES, file)),
+            file: Some(tokio::io::BufWriter::with_capacity(
+                FILE_IO_BUFFER_BYTES,
+                file,
+            )),
             last_progress_emit: None,
             final_path,
             final_destination,

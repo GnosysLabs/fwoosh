@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod crypto;
+pub mod fsutil;
 pub mod keychain;
 pub mod link;
 pub mod network;
@@ -81,7 +82,16 @@ fn restart_relay_subscribers(app: &tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let builder = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // Opening Fwoosh again (Start menu, a pinned icon) brings back the window
+    // hidden in the tray rather than starting a second copy. This has to be
+    // the first plugin. Debug builds skip it so they run beside an installed
+    // Fwoosh.
+    #[cfg(all(target_os = "windows", not(debug_assertions)))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        show_popup(app);
+    }));
+    let builder = builder
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
@@ -139,7 +149,7 @@ pub fn run() {
             let legacy_roster_path = app_data.join("roster.bin");
             let groups_dir = app_data.join("groups");
             let settings_path = app_data.join("settings.json");
-            #[cfg(all(desktop, not(target_os = "macos")))]
+            #[cfg(target_os = "linux")]
             let is_first_launch = !settings_path.exists();
             if let Ok(mut gd) = state.groups_dir.try_lock() {
                 *gd = Some(groups_dir.clone());
@@ -147,7 +157,7 @@ pub fn run() {
             if let Ok(mut sp) = state.settings_path.try_lock() {
                 *sp = Some(settings_path.clone());
             }
-            let mut loaded_settings = commands::load_settings(&settings_path);
+            let mut loaded_settings = commands::load_settings_with_secrets(&settings_path);
             if let Ok(mut invitations) = state.invitations.try_lock() {
                 *invitations = commands::load_invitations_from_keychain();
             }
@@ -167,7 +177,7 @@ pub fn run() {
                     }
                 }
             }
-            commands::save_settings(&settings_path, &loaded_settings)
+            commands::save_settings_with_secrets(&settings_path, &loaded_settings)
                 .expect("failed to persist sync group settings");
             if let Some(active_group_id) = loaded_settings.active_sync_group_id.as_deref() {
                 state
@@ -202,6 +212,7 @@ pub fn run() {
             // It reconnects through the normal relay catch-up path without a
             // push provider or a second backend.
             restart_relay_subscribers(app.handle());
+            tauri::async_runtime::spawn(commands::run_move_resender(state.clone()));
 
             #[cfg(all(desktop, not(target_os = "macos")))]
             {
@@ -211,7 +222,9 @@ pub fn run() {
                 let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
                 let _tray = TrayIconBuilder::new()
                     // Bare arrows mark: reads better than the app tile at tray size.
-                    .icon(tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?)
+                    .icon(tauri::image::Image::from_bytes(include_bytes!(
+                        "../icons/tray.png"
+                    ))?)
                     .menu(&menu)
                     // Let the click handler below open the popup; keep the menu
                     // accessible with a secondary click.
@@ -234,15 +247,19 @@ pub fn run() {
                     })
                     .build(app)?;
 
-                // Windows hides newly installed tray icons in the overflow
-                // area by default. Make the first successful launch visible
-                // so Store users know Fwoosh opened. Later launches start
-                // minimized, so the taskbar button is there without the popup
-                // taking focus.
                 if let Some(win) = app.get_webview_window("main") {
+                    // Fwoosh has no start at sign-in, so on Windows every
+                    // launch is someone opening it: show the window. Straight
+                    // to the tray would look like nothing happened.
                     #[cfg(target_os = "windows")]
-                    let _ = win.set_shadow(false);
+                    {
+                        let _ = win.set_shadow(false);
+                        show_popup(app.handle());
+                    }
 
+                    // Linux shows the first launch and starts minimized after
+                    // that.
+                    #[cfg(target_os = "linux")]
                     if is_first_launch {
                         show_popup(app.handle());
                     } else {
@@ -264,8 +281,8 @@ pub fn run() {
                     }
                     return;
                 }
-                // Keep the process alive: macOS minimizes to its Dock, while
-                // tray-oriented desktop platforms hide the popup.
+                // Keep the process alive: Windows hides the popup in the tray
+                // (or minimizes it, if the person prefers), others minimize.
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
                     let _ = commands::dismiss_main_window(window.app_handle().clone());
@@ -315,6 +332,7 @@ pub fn run() {
             commands::pairing_commands::create_link_code,
             commands::pairing_commands::cancel_link_code,
             commands::pairing_commands::pending_join_requests,
+            commands::pairing_commands::device_fingerprint,
             commands::pairing_commands::approve_join_request,
             commands::pairing_commands::reject_join_request,
             commands::pairing_commands::join_room,
@@ -352,6 +370,8 @@ pub fn run() {
             commands::dismiss_main_window,
             commands::show_main_window,
             commands::notify_incoming_clip,
+            commands::tray::window_settings,
+            commands::tray::set_keep_on_taskbar,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Fwoosh")

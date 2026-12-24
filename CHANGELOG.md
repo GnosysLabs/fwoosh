@@ -12,6 +12,36 @@ This project uses SemVer. Release tags should use the form `vX.Y.Z`.
   receiving clips and files. Settings includes previews and individual
   switches for sounds, transfer glow and the floating desktop devices.
 
+## 0.2.3
+
+Security and reliability. Update every device in a group to get all of it.
+
+- Removing a device now reaches every other device, including ones that were
+  off at the time. The admin's device list shows who hasn't been heard from.
+- Membership updates are encrypted on the relay, so it no longer sees device
+  names.
+- Incognito clips no longer show their text in notifications. Copying one
+  keeps it out of clipboard history on Windows and out of clipboard managers
+  on macOS that respect the setting.
+- Approving a device works in groups with a long history. The new device
+  needs this version for that.
+- The TURN password and relay access tokens moved from the settings file to
+  the system keychain.
+- Received files are marked as downloads, so Windows and macOS apply their
+  usual checks when you open them.
+- A device waiting to be approved shows its key, to compare with the one the
+  admin sees.
+- Settings survive a crash while saving.
+- Windows: closing Fwoosh hides it in the tray instead of leaving a taskbar
+  button. Settings → Keep on taskbar brings the old behavior back. Opening
+  Fwoosh always shows its window, and if it is already running that is the
+  running copy instead of a second one.
+- Windows: notifications from the Store version use the package's own identity.
+- Stricter checks on incoming messages, renames, file names and relay
+  connections.
+- The first-launch relay screen has a clearer layout, and Continue no longer
+  slides out of view after a connection test.
+
 ## 0.2.2
 
 - Fix the Windows taskbar icon sitting on a colored square: the Store package

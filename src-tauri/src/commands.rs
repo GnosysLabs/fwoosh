@@ -11,11 +11,14 @@
 //!   reassemble manifests + chunks, verify, decrypt, then emit a Tauri event
 //!   the frontend listens to.
 
+mod catch_up;
 mod group_keys;
 pub mod pairing_commands;
 pub mod relay_settings;
+mod settings_secrets;
 pub mod sync_groups;
 
+pub use catch_up::run_move_resender;
 use relay_settings::{
     apply_active_relay, group_relay, join_relay, relay_base, relay_display, sanitize_relay_config,
     share_code, split_link_code,
@@ -23,12 +26,13 @@ use relay_settings::{
 pub use relay_settings::{register_relay_tokens, relay_settings, set_default_relay, test_relay};
 
 pub use pairing_commands::{
-    approve_join_request, cancel_link_code, create_link_code, join_room, join_sync_group,
-    load_invitations_from_keychain, pending_join_requests, reject_join_request,
+    approve_join_request, cancel_link_code, create_link_code, device_fingerprint, join_room,
+    join_sync_group, load_invitations_from_keychain, pending_join_requests, reject_join_request,
 };
 use pairing_commands::{persist_invitations, start_link_code};
+pub use settings_secrets::{load_settings_with_secrets, save_settings_with_secrets};
 use sync_groups::{
-    activate_sync_group, add_sync_group_config, broadcast_roster, current_sync_group_id,
+    activate_sync_group, add_sync_group_config, current_sync_group_id,
     decode_persisted_roster_entries, detected_device_label, ensure_active_sync_group,
     ensure_expected_active_group, load_active_roster_chain_entries, load_sync_group_roster,
     normalize_stun_servers, persist_roster, persist_settings, persist_sync_group_roster_checked,
@@ -61,6 +65,7 @@ pub use history_commands::{
     copy_to_clipboard, delete_all_clips, delete_clip, recent_clips, search_clips, ClipDto,
 };
 pub mod transfer;
+pub mod tray;
 
 use crate::crypto::{self, DeviceKeypairs, StorePolicy};
 use crate::network::{self, InvitationRecord, InvitationStore};
@@ -119,6 +124,33 @@ use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::RTCPeerConnection;
+
+/// Characters that reorder or hide the text around them. In a name they can
+/// make `photo_gpj.exe` look like `photo_exe.jpg`.
+fn is_invisible_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Whether `text` starts like one of the control messages Fwoosh sends inside
+/// clips. A person's clip may not, or the receiving device would act on it.
+fn is_reserved_clip_text(text: &str) -> bool {
+    [
+        relay::GROUP_REMOVAL_NOTICE_MARKER,
+        ROSTER_MOVE_PREFIX,
+        FILE_SIGNAL_PREFIX,
+    ]
+    .iter()
+    .any(|prefix| text.starts_with(prefix))
+}
 
 /// Return the active roster after verifying that this device is its admin.
 ///
@@ -373,6 +405,12 @@ pub async fn send_clip(
     {
         return Err("selected group is not available".to_string());
     }
+    if is_reserved_clip_text(&text) {
+        return Err(
+            "This text looks like one of Fwoosh's own internal messages, so it can't be sent as a clip."
+                .to_string(),
+        );
+    }
     let guard = state.roster.lock().await;
     let verified = guard.as_ref().ok_or("not in a room")?;
     let recipients = verified.recipients();
@@ -485,9 +523,18 @@ pub fn dismiss_main_window(app: tauri::AppHandle) -> Result<(), String> {
             .get_webview_window("main")
             .ok_or_else(|| "main window not found".to_string())?;
 
-        // Minimize rather than hide so the app keeps its Dock/taskbar button.
-        // A hidden window drops out of the Windows and Linux taskbars.
-        return win.minimize().map_err(|e| e.to_string());
+        // Windows hides to the tray unless the person chose the taskbar.
+        #[cfg(target_os = "windows")]
+        {
+            tray::dismiss(&app, win);
+            Ok(())
+        }
+
+        // Elsewhere, minimize so the app keeps its Dock/taskbar button. macOS
+        // has no tray icon here, and many Linux desktops don't show one, so a
+        // hidden window could be impossible to get back.
+        #[cfg(not(target_os = "windows"))]
+        win.minimize().map_err(|e| e.to_string())
     }
 
     #[cfg(mobile)]
@@ -507,11 +554,41 @@ pub fn notify_incoming_clip(
     app: tauri::AppHandle,
     sender: String,
     preview: String,
+    private: bool,
 ) -> Result<(), String> {
+    // Notifications stay in the system's notification center and show on the
+    // lock screen, so an Incognito clip's text doesn't belong in one.
+    let preview = if private {
+        "New Incognito clip".to_string()
+    } else {
+        preview
+    };
+    show_notification(
+        &app,
+        "Fwoosh",
+        &format!("{sender}: {preview}\nOpen Fwoosh to copy"),
+    )
+}
+
+pub(crate) fn show_notification(
+    app: &tauri::AppHandle,
+    title: &str,
+    body: &str,
+) -> Result<(), String> {
+    // The Store package has its own notification identity, while the plugin
+    // always sends under the plain app identifier.
+    #[cfg(target_os = "windows")]
+    if let Some(app_id) = tray::packaged_app_id() {
+        return tauri_winrt_notification::Toast::new(&app_id)
+            .title(title)
+            .text1(body)
+            .show()
+            .map_err(|e| e.to_string());
+    }
     app.notification()
         .builder()
-        .title("Fwoosh")
-        .body(format!("{sender}: {preview}\nOpen Fwoosh to copy"))
+        .title(title)
+        .body(body)
         .show()
         .map_err(|e| e.to_string())
 }

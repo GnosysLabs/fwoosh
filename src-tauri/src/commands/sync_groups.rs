@@ -2,11 +2,27 @@
 
 use super::*;
 
+/// Read settings, falling back to the previous version if the file is damaged.
+/// A damaged file is kept as `settings.json.damaged` rather than overwritten.
 pub fn load_settings(path: &Path) -> AppSettings {
     let Ok(bytes) = std::fs::read(path) else {
         return AppSettings::default();
     };
-    match serde_json::from_slice::<AppSettings>(&bytes) {
+    if let Some(settings) = parse_settings(&bytes) {
+        return settings;
+    }
+    eprintln!("[settings] the settings file is damaged; trying the previous version");
+    let mut damaged = path.as_os_str().to_os_string();
+    damaged.push(".damaged");
+    let _ = std::fs::rename(path, damaged);
+    std::fs::read(crate::fsutil::backup_path(path))
+        .ok()
+        .and_then(|bytes| parse_settings(&bytes))
+        .unwrap_or_default()
+}
+
+fn parse_settings(bytes: &[u8]) -> Option<AppSettings> {
+    match serde_json::from_slice::<AppSettings>(bytes) {
         Ok(mut settings) => {
             if settings.stun_servers.is_empty()
                 || normalize_stun_servers(settings.stun_servers.clone()).is_err()
@@ -56,15 +72,15 @@ pub fn load_settings(path: &Path) -> AppSettings {
                 .or_else(|| settings.sync_groups.first().map(|group| group.id.clone()));
             settings.active_sync_group_id =
                 valid_active.or_else(|| settings.default_sync_group_id.clone());
-            settings
+            Some(settings)
         }
-        Err(_) => AppSettings::default(),
+        Err(_) => None,
     }
 }
 
 pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?;
-    std::fs::write(path, bytes).map_err(|e| e.to_string())
+    crate::fsutil::write_atomic_with_backup(path, &bytes).map_err(|e| e.to_string())
 }
 
 pub(super) async fn persist_settings(state: &Arc<AppState>) -> Result<(), String> {
@@ -72,7 +88,7 @@ pub(super) async fn persist_settings(state: &Arc<AppState>) -> Result<(), String
         return Ok(());
     };
     let settings = state.settings.lock().await.clone();
-    save_settings(&path, &settings)
+    save_settings_with_secrets(&path, &settings)
 }
 
 pub(super) fn sanitize_sync_group_name(name: &str) -> Result<String, String> {
@@ -130,6 +146,11 @@ pub fn prepare_sync_groups(
 }
 
 pub(super) fn sanitize_device_label(label: &str) -> Result<String, String> {
+    let label: String = label
+        .chars()
+        .filter(|c| !is_invisible_format_char(*c))
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
     let compact = label.split_whitespace().collect::<Vec<_>>().join(" ");
     let trimmed = compact.trim();
     if trimmed.is_empty() {
@@ -331,6 +352,15 @@ pub struct DeviceDto {
     pub is_self: bool,
     pub is_admin: bool,
     pub can_revoke: bool,
+    /// This device (as admin) hasn't heard from it since a device was
+    /// removed, so it may still be sending on the group's old topic.
+    pub behind: bool,
+}
+
+#[derive(serde::Serialize)]
+pub struct RevokeDeviceDto {
+    /// The relay has the news for the other devices. If not, it is retried.
+    pub delivered: bool,
 }
 
 pub(super) async fn configured_groups_dir(state: &Arc<AppState>) -> Result<PathBuf, String> {
@@ -501,6 +531,7 @@ async fn stop_active_group_runtime(state: &Arc<AppState>) {
     *state.pending_network_join.lock().await = None;
     state.pending.lock().await.clear();
     state.deferred_future_clips.lock().await.clear();
+    state.retired_topics.lock().await.clear();
     *state.last_outbound_epoch.lock().await = None;
 }
 
@@ -523,6 +554,7 @@ pub(super) async fn activate_sync_group(
         return Err("sync group not found".to_string());
     }
 
+    let membership = state.membership.lock().await;
     stop_active_group_runtime(state).await;
     let groups_dir = configured_groups_dir(state).await?;
     let roster_path = group_roster_path(&groups_dir, group_id)?;
@@ -534,6 +566,7 @@ pub(super) async fn activate_sync_group(
     *state.roster.lock().await = roster;
     state.settings.lock().await.active_sync_group_id = Some(group_id.to_string());
     persist_settings(state).await?;
+    drop(membership);
 
     if let Some(topic) = topic {
         start_subscriber(state, app.clone(), &topic).await;
@@ -647,6 +680,7 @@ async fn create_roster_for_active_group(
 ) -> Result<PairingCodeDto, String> {
     let label = sanitize_device_label(&label).unwrap_or_else(|_| detected_device_label());
     let network_id = current_sync_group_id(state).await?;
+    let membership = state.membership.lock().await;
     group_keys::create_group_master(state, &network_id)?;
     let topic = roster::new_topic();
     let genesis = roster::build_genesis(&state.device, &label, &topic);
@@ -654,8 +688,8 @@ async fn create_roster_for_active_group(
     let verified = VerifiedRoster::verify_first(signed.clone()).map_err(|e| e.to_string())?;
     *state.roster.lock().await = Some(verified);
     persist_roster(state, &signed).await;
+    drop(membership);
     start_subscriber(state, app.clone(), &topic).await;
-    broadcast_roster(state, &signed, &topic).await;
     let _ = app.emit("sync-groups-updated", ());
     start_link_code(state, app, &network_id).await
 }
@@ -735,6 +769,7 @@ pub async fn roster_devices(state: State<'_, Arc<AppState>>) -> Result<Vec<Devic
     let guard = state.roster.lock().await;
     let verified = guard.as_ref().ok_or("not in a room")?;
     let am_admin = state.device.signing_pub == verified.entry.admin_id;
+    let retired = state.retired_topics.lock().await;
     Ok(verified
         .entry
         .devices
@@ -748,6 +783,9 @@ pub async fn roster_devices(state: State<'_, Arc<AppState>>) -> Result<Vec<Devic
                 is_self,
                 is_admin,
                 can_revoke: am_admin && !is_self && !is_admin,
+                behind: retired
+                    .iter()
+                    .any(|item| item.waiting.contains(&d.signing_pub)),
             }
         })
         .collect())
@@ -766,6 +804,33 @@ pub async fn create_room(
     create_roster_for_active_group(state.inner(), app, label).await
 }
 
+/// Admin: sign and install a new label for one device. The caller holds the
+/// membership lock and read `verified` under it. `None` if the device already
+/// has that label.
+pub(super) async fn install_device_label(
+    state: &Arc<AppState>,
+    verified: &VerifiedRoster,
+    device_id: &crypto::Ed25519PubKey,
+    label: &str,
+) -> Result<Option<VerifiedRoster>, String> {
+    if verified
+        .entry
+        .devices
+        .iter()
+        .any(|device| &device.signing_pub == device_id && device.label == label)
+    {
+        return Ok(None);
+    }
+    let unsigned = roster::build_update_device_label(&verified.entry, device_id, label)
+        .map_err(|e| e.to_string())?;
+    let signed = roster::sign_and_chain(&state.device, unsigned, Some(&verified.entry))
+        .map_err(|e| e.to_string())?;
+    let next = verified.verify_next(signed).map_err(|e| e.to_string())?;
+    *state.roster.lock().await = Some(next.clone());
+    persist_roster(state, &next.entry).await;
+    Ok(Some(next))
+}
+
 #[tauri::command]
 pub async fn rename_device(
     state: State<'_, Arc<AppState>>,
@@ -779,6 +844,7 @@ pub async fn rename_device(
     }
     persist_settings(state.inner()).await?;
 
+    let membership = state.membership.lock().await;
     let Some(verified) = state.roster.lock().await.clone() else {
         return Ok(());
     };
@@ -788,23 +854,20 @@ pub async fn rename_device(
     }
 
     if state.device.signing_pub == verified.entry.admin_id {
-        let unsigned =
-            roster::build_update_device_label(&verified.entry, &state.device.signing_pub, &label)
-                .map_err(|e| e.to_string())?;
-        let signed = roster::sign_and_chain(&state.device, unsigned, Some(&verified.entry))
-            .map_err(|e| e.to_string())?;
-        let next = verified
-            .verify_next(signed.clone())
-            .map_err(|e| e.to_string())?;
-        let topic = next.topic().to_string();
-        *state.roster.lock().await = Some(next.clone());
+        let Some(next) =
+            install_device_label(state.inner(), &verified, &state.device.signing_pub, &label)
+                .await?
+        else {
+            return Ok(());
+        };
+        drop(membership);
         cancel_transfers_not_in_roster(&state, &app, &next).await;
-        persist_roster(&state, &signed).await;
-        broadcast_roster(&state, &signed, &topic).await;
+        catch_up::publish_roster_update(state.inner(), &verified, &next.entry).await;
         let _ = app.emit("roster-updated", ());
         return Ok(());
     }
 
+    drop(membership);
     let msg = sign_rename_device(
         &state.device,
         verified.topic().to_string(),
@@ -821,34 +884,6 @@ pub async fn rename_device(
     )
     .await?;
     Ok(())
-}
-
-/// Broadcast a roster entry to the relay so other devices can adopt/update.
-pub(super) async fn broadcast_roster(
-    state: &Arc<AppState>,
-    entry: &roster::RosterEntry,
-    topic: &str,
-) {
-    let msg = match postcard::to_allocvec(&WireMessage::Roster(entry.clone())) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("failed to encode roster: {e}");
-            return;
-        }
-    };
-    let base = state.ntfy_base.lock().await.clone();
-    for attempt in 0..3 {
-        match ntfy::publish(&base, topic, &msg, "roster").await {
-            Ok(_) => return,
-            Err(e) if attempt < 2 => {
-                eprintln!("retrying roster broadcast after error: {e}");
-                tokio::time::sleep(std::time::Duration::from_millis(500 * (attempt + 1))).await;
-            }
-            Err(e) => {
-                eprintln!("failed to broadcast roster: {e}");
-            }
-        }
-    }
 }
 
 /// Load the verified persisted roster chain for the active group so we can
@@ -905,7 +940,7 @@ pub(super) async fn persist_sync_group_roster_checked(
     let groups_dir = configured_groups_dir(state).await?;
     let path = group_roster_path(&groups_dir, group_id)?;
     let bytes = build_persisted_roster_chain(&path, entry)?;
-    std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+    crate::fsutil::write_atomic(&path, &bytes).map_err(|e| e.to_string())?;
     Ok(path)
 }
 
@@ -913,7 +948,7 @@ pub(super) async fn persist_roster(state: &Arc<AppState>, entry: &roster::Roster
     if let Some(path) = state.roster_path.lock().await.clone() {
         match build_persisted_roster_chain(&path, entry) {
             Ok(bytes) => {
-                if let Err(e) = std::fs::write(&path, &bytes) {
+                if let Err(e) = crate::fsutil::write_atomic(&path, &bytes) {
                     eprintln!("failed to persist roster: {e}");
                 }
             }
@@ -1042,6 +1077,7 @@ pub(super) async fn remove_sync_group_from_device(
     if let Some(next_id) = next_id {
         activate_sync_group(state, app, &next_id).await?;
     } else {
+        let _membership = state.membership.lock().await;
         stop_active_group_runtime(state).await;
         let mut settings = state.settings.lock().await;
         settings.active_sync_group_id = None;
@@ -1069,6 +1105,7 @@ pub(super) async fn remove_sync_group_from_device(
     state
         .store
         .delete_group_secrets(group_id)
+        .and_then(|_| state.store.delete_group_sync_state(group_id))
         .map_err(|error| error.to_string())?;
     state
         .invitations
@@ -1140,7 +1177,7 @@ pub async fn revoke_device(
     app: tauri::AppHandle,
     group_id: String,
     device_id: String,
-) -> Result<(), String> {
+) -> Result<RevokeDeviceDto, String> {
     let group_id = group_id.trim().to_string();
     {
         let settings = state.settings.lock().await;
@@ -1163,99 +1200,46 @@ pub async fn revoke_device(
         return Err("cannot revoke this device".to_string());
     }
 
-    let old_topic = verified.topic().to_string();
-    let old_psk = group_keys::clip_psk(state.inner(), &old_topic).await?;
-    let victim_recipient = verified
-        .entry
-        .devices
-        .iter()
-        .find(|device| device.signing_pub == victim)
-        .map(|device| crypto::Recipient {
-            id: device.signing_pub.clone(),
-            x25519: device.x25519_pub.clone(),
-        })
-        .ok_or_else(|| "device is not an active group member".to_string())?;
-    let removal_notice = crypto::seal_clip(
-        &state.device,
-        &[victim_recipient],
-        &encode_group_removal_notice(),
-        &old_topic,
-        verified.epoch(),
-        StorePolicy::Private,
-        now_unix(),
-        &old_psk,
-    )
-    .map_err(|e| e.to_string())?;
-    let base = state.ntfy_base.lock().await.clone();
-    // The victim must receive this authenticated tombstone while it can still
-    // decrypt the current epoch. Relay caching allows an offline victim to
-    // catch up, while the private store policy keeps it out of clip history.
-    publish_sealed_clip(
-        &base,
-        &old_topic,
-        removal_notice,
-        ntfy::PublishOptions::default(),
-    )
-    .await?;
+    // Fail before changing anything if this group has no keys to rotate.
+    group_keys::clip_psk(state.inner(), verified.topic()).await?;
+    let next = install_revocation(state.inner(), &group_id, &victim).await?;
+    cancel_transfers_not_in_roster(&state, &app, &next).await;
+    state.pending.lock().await.clear();
+    // Also starts following the old topic, for members that miss the move.
+    start_subscriber(&state, app.clone(), next.topic()).await;
+    let _ = app.emit("roster-updated", ());
 
-    let new_topic = roster::new_topic();
-    let unsigned = roster::build_revoke_device(&verified.entry, &victim, &new_topic)
+    // The removal is final on this device from here on. Whatever can't be
+    // delivered now is retried and repeated until every member has moved.
+    let _ = catch_up::send_due_moves(state.inner()).await;
+    let delivered = state
+        .store
+        .topic_move_sent_at(&group_id, next.epoch())
+        .is_ok_and(|sent| sent.is_some());
+    Ok(RevokeDeviceDto { delivered })
+}
+
+/// Admin: sign, save and install the roster without `victim`, on a new topic.
+pub(super) async fn install_revocation(
+    state: &Arc<AppState>,
+    group_id: &str,
+    victim: &crypto::Ed25519PubKey,
+) -> Result<VerifiedRoster, String> {
+    let _membership = state.membership.lock().await;
+    let verified = require_admin_roster(state, "revoke devices").await?;
+    {
+        let settings = state.settings.lock().await;
+        ensure_expected_active_group(&settings, group_id, "removing the device")?;
+    }
+    let unsigned = roster::build_revoke_device(&verified.entry, victim, &roster::new_topic())
         .map_err(|e| e.to_string())?;
     let signed = roster::sign_and_chain(&state.device, unsigned, Some(&verified.entry))
         .map_err(|e| e.to_string())?;
-    let next = verified
-        .verify_next(signed.clone())
-        .map_err(|e| e.to_string())?;
-
-    let move_text = encode_roster_move(&signed)?;
-    let recipients = next.recipients();
-    let sealed = crypto::seal_clip(
-        &state.device,
-        &recipients,
-        &move_text,
-        &old_topic,
-        verified.epoch(),
-        StorePolicy::Private,
-        now_unix(),
-        &old_psk,
-    )
-    .map_err(|e| e.to_string())?;
-
-    // The new topic gets a new secret. It goes out first, wrapped for each
-    // remaining device under its own pairwise key: the removed device holds
-    // the old topic secret, so nothing protected only by that (like the
-    // roster move below) may carry the new one.
-    group_keys::publish_topic_keys(
-        state.inner(),
-        &group_id,
-        &next,
-        &new_topic,
-        &old_topic,
-        None,
-    )
-    .await?;
-    publish_sealed_clip(&base, &old_topic, sealed, ntfy::PublishOptions::default()).await?;
-
+    let next = verified.verify_next(signed).map_err(|e| e.to_string())?;
+    // Saved before anyone hears of it: a crash after this resumes the
+    // delivery, while the other order could leave the members on a roster
+    // their admin doesn't have.
+    persist_sync_group_roster_checked(state, group_id, &next.entry).await?;
     *state.roster.lock().await = Some(next.clone());
-    cancel_transfers_not_in_roster(&state, &app, &next).await;
-    state.pending.lock().await.clear();
-    persist_roster(&state, &signed).await;
-    start_subscriber(&state, app.clone(), &new_topic).await;
-    broadcast_roster(&state, &signed, &new_topic).await;
-    // Repeat the key delivery on the new topic for devices that were offline
-    // long enough to miss the old one and arrive by roster catch-up.
-    if let Err(error) = group_keys::publish_topic_keys(
-        state.inner(),
-        &group_id,
-        &next,
-        &new_topic,
-        &new_topic,
-        None,
-    )
-    .await
-    {
-        eprintln!("failed to repeat group key delivery on the new topic: {error}");
-    }
-    let _ = app.emit("roster-updated", ());
-    Ok(())
+    Ok(next)
 }

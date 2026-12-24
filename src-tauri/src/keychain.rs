@@ -1,8 +1,8 @@
 //! OS credential storage: device keypairs + a separate local DB key.
 //!
 //! Primary store: the OS keychain (Windows Credential Manager via DPAPI, macOS
-//! Keychain). A raw file fallback exists only for tests or explicit development
-//! opt-in via `FWOOSH_ALLOW_FILE_KEY_FALLBACK=1`.
+//! Keychain). A raw file fallback exists only in debug builds, for tests or
+//! explicit opt-in via `FWOOSH_ALLOW_FILE_KEY_FALLBACK=1`.
 //!
 //! Security note: OS keychain storage protects against other *users* reading
 //! secrets, but not against malware running as the same logged-in user. The
@@ -108,7 +108,8 @@ fn fallback_path(name: &str) -> PathBuf {
 }
 
 fn fallback_enabled() -> bool {
-    cfg!(test) || std::env::var_os("FWOOSH_ALLOW_FILE_KEY_FALLBACK").is_some()
+    cfg!(debug_assertions)
+        && (cfg!(test) || std::env::var_os("FWOOSH_ALLOW_FILE_KEY_FALLBACK").is_some())
 }
 
 fn prefer_file_fallback() -> bool {
@@ -378,6 +379,30 @@ pub fn load_invitation_blob() -> Result<Option<Vec<u8>>, KeychainError> {
         Err(KeychainError::NotFound) => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// A password or token for a server the person set up (TURN, private relay).
+pub fn save_service_secret(name: &str, secret: &str) -> Result<(), KeychainError> {
+    set_secret(name, secret.as_bytes())
+}
+
+pub fn load_service_secret(name: &str) -> Result<Option<String>, KeychainError> {
+    match get_secret(name) {
+        Ok(blob) => String::from_utf8(blob)
+            .map(Some)
+            .map_err(|_| KeychainError::Corrupt("service secret is not text")),
+        Err(KeychainError::NotFound) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn delete_service_secret(name: &str) -> Result<(), KeychainError> {
+    ensure_platform_store()?;
+    if let Ok(entry) = Entry::new(SERVICE, name) {
+        let _ = entry.delete_credential();
+    }
+    let _ = std::fs::remove_file(fallback_path(name));
+    Ok(())
 }
 
 pub fn delete_invitation_blob() -> Result<(), KeychainError> {

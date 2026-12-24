@@ -384,7 +384,7 @@ pub async fn pending_join_requests(
             invite_id: pending.request.invite_id.clone(),
             network_id: pending.network_id.clone(),
             label: pending.request.identity.label.clone(),
-            fingerprint: hex::encode(&pending.request.identity.signing_pub.0[..4]),
+            fingerprint: fingerprint(&pending.request.identity.signing_pub),
             received_at: pending.received_at,
         })
         .collect();
@@ -439,6 +439,58 @@ pub async fn reject_join_request(
     Ok(())
 }
 
+/// The attachment form of a grant whose message form would be over the
+/// relay's limit, which a group reaches after a handful of changes.
+pub(super) fn split_large_grant(
+    grant: &PairingRosterGrant,
+) -> Result<Option<(PairingGrantNotice, Vec<u8>)>, String> {
+    let inline = postcard::to_allocvec(&WireMessage::PairingGrant(grant.clone()))
+        .map_err(|e| e.to_string())?;
+    if ntfy::fits_in_message(inline.len()) {
+        return Ok(None);
+    }
+    Ok(Some((
+        PairingGrantNotice {
+            invite_id: grant.invite_id.clone(),
+            recipient_id: grant.recipient_id.clone(),
+        },
+        postcard::to_allocvec(&grant.sealed).map_err(|e| e.to_string())?,
+    )))
+}
+
+async fn publish_grant(base: &str, topic: &str, grant: PairingRosterGrant) -> Result<(), String> {
+    let Some((notice, sealed)) = split_large_grant(&grant)? else {
+        return publish_wire(
+            base,
+            topic,
+            WireMessage::PairingGrant(grant),
+            "join-approved",
+        )
+        .await;
+    };
+    let notice = postcard::to_allocvec(&WireMessage::PairingGrantAttachment(notice))
+        .map_err(|e| e.to_string())?;
+    ntfy::publish_attachment_with_options(
+        base,
+        topic,
+        &notice,
+        sealed,
+        ntfy::PublishOptions::default(),
+    )
+    .await
+    .map_err(|e| format!("Could not send the group to the new device: {e}"))
+}
+
+/// The short form of this device's key, as an admin sees it on a request.
+#[tauri::command]
+pub fn device_fingerprint(state: State<'_, Arc<AppState>>) -> String {
+    fingerprint(&state.device.signing_pub)
+}
+
+fn fingerprint(id: &crypto::Ed25519PubKey) -> String {
+    hex::encode(&id.0[..4])
+}
+
 #[tauri::command]
 pub async fn approve_join_request(
     state: State<'_, Arc<AppState>>,
@@ -469,7 +521,9 @@ pub async fn approve_join_request(
         return Err("invitation is expired or revoked".to_string());
     }
 
+    let membership = state.membership.lock().await;
     let verified = require_admin_roster(state.inner(), "approve join requests").await?;
+    let before = verified.clone();
     let existing_identity = verified
         .entry
         .devices
@@ -501,9 +555,10 @@ pub async fn approve_join_request(
         persist_sync_group_roster_checked(state.inner(), &pending.network_id, &next.entry).await?;
     require_pending_group_active(state.inner(), &pending, "approving").await?;
     *state.roster.lock().await = Some(next.clone());
+    drop(membership);
     if roster_changed {
         cancel_transfers_not_in_roster(&state, &app, &next).await;
-        broadcast_roster(&state, &next.entry, next.topic()).await;
+        catch_up::publish_roster_update(state.inner(), &before, &next.entry).await;
     }
 
     let roster_chain = std::fs::read(&roster_path)
@@ -552,13 +607,7 @@ pub async fn approve_join_request(
         sealed,
     };
     let base = state.ntfy_base.lock().await.clone();
-    publish_wire(
-        &base,
-        &pending.rendezvous_topic,
-        WireMessage::PairingGrant(grant),
-        "join-approved",
-    )
-    .await?;
+    publish_grant(&base, &pending.rendezvous_topic, grant).await?;
     mark_pairing_request_decided(state.inner(), &pending)?;
     state.pending_joins.lock().await.remove(&request_id);
     // Link-code invitations are single-use.

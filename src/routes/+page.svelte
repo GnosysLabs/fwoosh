@@ -129,6 +129,11 @@
   let lastArrival = -Infinity;
   let edgeError = $state(false);
   const departed = new Set<string>();
+  // Windows only: closing hides Fwoosh in the tray unless this is on.
+  let traySupported = $state(false);
+  let keepOnTaskbar = $state(false);
+  let savingKeepOnTaskbar = $state(false);
+  let closesToTray = $derived(traySupported && !keepOnTaskbar);
   let scanningPairingCode = $state(false);
   let scanFeedback = $state("");
   let scanFeedbackTarget = $state<"join" | "new-group" | null>(null);
@@ -147,6 +152,7 @@
   let settingsButton = $state<HTMLButtonElement | null>(null);
   let devicesButton = $state<HTMLButtonElement | null>(null);
   let pendingJoins = $state<PendingJoinDto[]>([]);
+  let deviceFingerprint = $state("");
   let resolvingJoinId = $state("");
   let resolvingJoinAction = $state<"approve" | "reject" | "">("");
   let removingDeviceId = $state("");
@@ -325,6 +331,8 @@
     preview: string;
     text: string;
     ts?: number;
+    /** Sent with Incognito: kept out of notifications and clipboard history. */
+    private?: boolean;
     desktop_attention_handled?: boolean;
   }
   interface RelayStatusDto {
@@ -339,6 +347,8 @@
     is_self: boolean;
     is_admin: boolean;
     can_revoke: boolean;
+    /** Not heard from since a device was removed (admin only). */
+    behind: boolean;
   }
   interface SyncGroupDto {
     id: string;
@@ -445,6 +455,7 @@
   let unlisteners: Array<() => void | Promise<void>> = [];
 
   onMount(() => {
+    void invoke<string>("device_fingerprint").then((key) => (deviceFingerprint = key));
     pairingTickTimer = setInterval(() => {
       nowSeconds = Math.floor(Date.now() / 1000);
     }, 1000);
@@ -483,6 +494,15 @@
         nativeEffects = currentPlatform === "windows" || currentPlatform === "macos";
       } catch {
         isMobile = false;
+      }
+      try {
+        const windowSettings = await invoke<{ tray_supported: boolean; keep_on_taskbar: boolean }>(
+          "window_settings"
+        );
+        traySupported = windowSettings.tray_supported;
+        keepOnTaskbar = windowSettings.keep_on_taskbar;
+      } catch {
+        traySupported = false;
       }
       try {
         deviceLabel = await invoke<string>("suggest_device_label");
@@ -1499,7 +1519,21 @@
     await copyText(pairingUri, "Code copied");
   }
 
-  async function minimizePopup() {
+  async function toggleKeepOnTaskbar() {
+    if (savingKeepOnTaskbar) return;
+    const keep = !keepOnTaskbar;
+    savingKeepOnTaskbar = true;
+    try {
+      await invoke("set_keep_on_taskbar", { keep });
+      keepOnTaskbar = keep;
+    } catch (e) {
+      showStatus("err", String(e));
+    } finally {
+      savingKeepOnTaskbar = false;
+    }
+  }
+
+  async function dismissPopup() {
     settingsOpen = false;
     if (isMobile) return;
     await invoke("dismiss_main_window");
@@ -2002,7 +2036,11 @@
       if (!granted) granted = (await requestPermission()) === "granted";
       if (!granted) return;
 
-      await invoke("notify_incoming_clip", { sender: p.sender, preview: p.preview });
+      await invoke("notify_incoming_clip", {
+        sender: p.sender,
+        preview: p.preview,
+        private: p.private ?? false,
+      });
     } catch {
       /* notifications optional */
     }
@@ -2011,7 +2049,7 @@
   async function copyToastText() {
     if (!toast) return;
     try {
-      await invoke("copy_to_clipboard", { text: toast.text });
+      await invoke("copy_to_clipboard", { text: toast.text, private: toast.private ?? false });
       clearToast();
     } catch {
       /* ignore */
@@ -2064,7 +2102,7 @@
         closeDevicesView();
         return;
       }
-      if (!isMobile) void minimizePopup();
+      if (!isMobile) void dismissPopup();
     }
   }
 
@@ -2145,8 +2183,18 @@
     if (!(await confirm("Remove this device from the group?"))) return;
     removingDeviceId = id;
     try {
-      await invoke("revoke_device", { deviceId: id, groupId });
+      const { delivered } = await invoke<{ delivered: boolean }>("revoke_device", {
+        deviceId: id,
+        groupId,
+      });
       await refreshRoom();
+      if (!delivered) {
+        showStatus(
+          "err",
+          "Device removed here, but the relay can’t be reached. Fwoosh will keep trying to tell your other devices.",
+          8000
+        );
+      }
     } catch (e) {
       showStatus("err", String(e));
     } finally {
@@ -2190,44 +2238,7 @@
     <p class="settings-help">{relaySettings?.public_relay ?? "ntfy.sh"}, free with no setup.</p>
   {:else}
     <p class="settings-help">An ntfy server you run.</p>
-    <label class="settings-title" for={`${idPrefix}-relay-url`}>Server address</label>
-    <input
-      id={`${idPrefix}-relay-url`}
-      class="settings-input"
-      type="url"
-      inputmode="url"
-      placeholder="https://ntfy.example.com"
-      autocomplete="off"
-      autocapitalize="off"
-      spellcheck="false"
-      bind:value={relayUrlDraft}
-      oninput={() => {
-        relayTestResult = null;
-        relayTestError = "";
-      }}
-      onkeydown={(e) => e.stopPropagation()}
-    />
-    <div class="settings-label-row">
-      <label class="settings-title" for={`${idPrefix}-relay-token`}>Access token <span>(optional)</span></label>
-      {@render helpTip(`${idPrefix}-token`, "Only needed if your ntfy server requires sign-in. It's stored on this device and only sent to that server.")}
-    </div>
-    <input
-      id={`${idPrefix}-relay-token`}
-      class="settings-input"
-      type="password"
-      placeholder={relaySettings?.default_has_token && relayUrlDraft.trim() === (relaySettings?.default_url ?? "")
-        ? "Saved. Leave blank to keep it"
-        : "tk_…"}
-      autocomplete="off"
-      spellcheck="false"
-      bind:value={relayTokenDraft}
-      onkeydown={(e) => e.stopPropagation()}
-    />
-    <button
-      class="mini-action full"
-      onclick={() => void testRelay()}
-      disabled={relayTesting || !relayUrlDraft.trim()}
-    >{relayTesting ? "Testing…" : "Test connection"}</button>
+    {@render relayFields(idPrefix)}
   {/if}
   {#if relayTestResult}
     <div
@@ -2249,6 +2260,47 @@
       <span>{relayTestError}</span>
     </div>
   {/if}
+{/snippet}
+
+{#snippet relayFields(idPrefix: string)}
+  <label class="settings-title" for={`${idPrefix}-relay-url`}>Server address</label>
+  <input
+    id={`${idPrefix}-relay-url`}
+    class="settings-input"
+    type="url"
+    inputmode="url"
+    placeholder="https://ntfy.example.com"
+    autocomplete="off"
+    autocapitalize="off"
+    spellcheck="false"
+    bind:value={relayUrlDraft}
+    oninput={() => {
+      relayTestResult = null;
+      relayTestError = "";
+    }}
+    onkeydown={(e) => e.stopPropagation()}
+  />
+  <div class="settings-label-row">
+    <label class="settings-title" for={`${idPrefix}-relay-token`}>Access token <span>(optional)</span></label>
+    {@render helpTip(`${idPrefix}-token`, "Only needed if your ntfy server requires sign-in. It's stored on this device and only sent to that server.")}
+  </div>
+  <input
+    id={`${idPrefix}-relay-token`}
+    class="settings-input"
+    type="password"
+    placeholder={relaySettings?.default_has_token && relayUrlDraft.trim() === (relaySettings?.default_url ?? "")
+      ? "Saved. Leave blank to keep it"
+      : "tk_…"}
+    autocomplete="off"
+    spellcheck="false"
+    bind:value={relayTokenDraft}
+    onkeydown={(e) => e.stopPropagation()}
+  />
+  <button
+    class="mini-action full"
+    onclick={() => void testRelay()}
+    disabled={relayTesting || !relayUrlDraft.trim()}
+  >{relayTesting ? "Testing…" : "Test connection"}</button>
 {/snippet}
 
 <svelte:window on:keydown={onKeydown} on:click={closeSettingsOnOutsideClick} />
@@ -2328,9 +2380,10 @@
         </svg>
       </button>
       {#if !isMobile}
-        <button class="icon-btn minimize-btn" aria-label="Minimize Fwoosh" title="Minimize Fwoosh" onclick={minimizePopup}>
+        {@const dismissLabel = closesToTray ? "Close to tray" : "Minimize Fwoosh"}
+        <button class="icon-btn minimize-btn" aria-label={dismissLabel} title={dismissLabel} onclick={dismissPopup}>
           <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M6 12h12" />
+            <path d={closesToTray ? "M7 7l10 10M17 7 7 17" : "M6 12h12"} />
           </svg>
         </button>
       {/if}
@@ -2455,6 +2508,26 @@
               </div>
             {/if}
           </div>
+          {#if traySupported}
+            <div class="settings-section settings-window">
+              <div>
+                <div class="settings-title" id="keep-on-taskbar-label">Keep on taskbar</div>
+                <p class="settings-help" id="keep-on-taskbar-help">
+                  {keepOnTaskbar
+                    ? "Closing Fwoosh minimizes it to the taskbar."
+                    : "Closing Fwoosh hides it in the tray, near the clock."}
+                </p>
+              </div>
+              <button
+                class="switch"
+                role="switch"
+                aria-checked={keepOnTaskbar}
+                aria-labelledby="keep-on-taskbar-label"
+                aria-describedby="keep-on-taskbar-help"
+                onclick={toggleKeepOnTaskbar}
+              ></button>
+            </div>
+          {/if}
           <details class="settings-section settings-advanced">
             <summary class="settings-title">Advanced</summary>
             <div class="settings-advanced-body">
@@ -2708,21 +2781,78 @@
 
       {#if !inRoom && !activeSyncGroup && relayChoicePending}
         <div class="room-empty initial-setup relay-choice">
-          <div class="onboarding-intro">
-            <h2>Pick a relay</h2>
-            <p>Fwoosh sends your encrypted clips through a relay. Use the free public one, or your own ntfy server.</p>
+          <div class="relay-choice-scroll">
+            <!-- Server problems need the room, so the intro makes way for them. -->
+            {#if !relayTestResult?.problems.length}
+              <div class="onboarding-intro">
+                <h2>Pick a relay</h2>
+                <p>It carries your clips but can't read them.</p>
+              </div>
+            {/if}
+            <div class="relay-options" role="radiogroup" aria-label="Relay server">
+              <button
+                class="relay-option"
+                class:active={relayMode === "public"}
+                role="radio"
+                aria-checked={relayMode === "public"}
+                onclick={() => setRelayMode("public")}
+              >
+                <svg class="relay-option-icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <circle cx="12" cy="12" r="9" />
+                  <path d="M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3Z" />
+                </svg>
+                <span class="relay-option-check" aria-hidden="true"></span>
+                <strong>Public relay</strong>
+                <span class="relay-option-copy">Free on {relaySettings?.public_relay ?? "ntfy.sh"}</span>
+              </button>
+              <button
+                class="relay-option"
+                class:active={relayMode === "custom"}
+                role="radio"
+                aria-checked={relayMode === "custom"}
+                onclick={() => setRelayMode("custom")}
+              >
+                <svg class="relay-option-icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <rect x="3" y="4" width="18" height="7" rx="2" />
+                  <rect x="3" y="13" width="18" height="7" rx="2" />
+                  <path d="M7 7.5h.01M7 16.5h.01" />
+                </svg>
+                <span class="relay-option-check" aria-hidden="true"></span>
+                <strong>My own server</strong>
+                <span class="relay-option-copy">An ntfy server you run</span>
+              </button>
+            </div>
+            {#if relayMode === "custom"}
+              <div class="relay-choice-form">
+                {@render relayFields("onboarding")}
+              </div>
+            {/if}
           </div>
-          <div class="relay-choice-form">
-            {@render relayForm("onboarding")}
-          </div>
-          <div class="room-actions">
+          <div class="relay-choice-footer">
             <button
-              class="ghost onboarding-create"
+              class="send-btn"
               onclick={() => void saveRelayChoice()}
               disabled={relaySaving || relayTesting}
             >{relaySaving || relayTesting ? "Checking…" : "Continue"}</button>
+            {#if relayTestError}
+              <p class="err" role="alert">{relayTestError}</p>
+            {:else if relayTestResult}
+              {@const usable = relayTestResult.can_publish && relayTestResult.can_subscribe}
+              {@const host = relayTestResult.base.replace(/^https:\/\//, "")}
+              <div role="status" aria-live="polite">
+                <p class:ok={usable} class:err={!usable}>
+                  {usable
+                    ? `Connected to ${host} in ${relayTestResult.latency_ms} ms`
+                    : `${host} answered, but Fwoosh can't use it yet`}
+                </p>
+                {#each relayTestResult.problems as problem}
+                  <p>{problem}</p>
+                {/each}
+              </div>
+            {:else}
+              <p>You can change this later in Settings, Advanced.</p>
+            {/if}
           </div>
-          <p class="settings-help relay-choice-note">You can change this later in Settings, Advanced.</p>
         </div>
       {:else if !inRoom}
         <div class="room-empty" class:initial-setup={!activeSyncGroup}>
@@ -2843,7 +2973,7 @@
           <p class="devices-lede">
             {activeSyncGroup.connected
               ? "Anything you send goes to every device in this group."
-              : "Waiting for the group’s admin to approve this device."}
+              : `Waiting for the group’s admin to approve this device.${deviceFingerprint ? ` The admin should see key ${deviceFingerprint}.` : ""}`}
           </p>
 
           <!-- One list: requests first, then devices, then the add row. -->
@@ -2908,6 +3038,9 @@
                       <span class="device-meta">
                         {d.is_self ? "This device" : `Key ${d.id.slice(0, 8)}`}{d.is_admin ? " · Admin" : ""}
                       </span>
+                      {#if d.behind}
+                        <span class="device-meta">Not heard from since the last removal. Open Fwoosh there, on the latest version.</span>
+                      {/if}
                     </div>
                     <div class="device-item-actions">
                       {#if d.is_self}
@@ -9768,6 +9901,13 @@
     padding: 10px 0;
     border-top: 1px solid var(--line-soft);
   }
+  .card .settings-section.settings-window {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+  }
+
   .setting-line > div {
     display: flex;
     flex-direction: column;
@@ -9918,24 +10058,147 @@
     margin: 12px 0 8px;
     background: var(--line, rgba(127, 127, 127, 0.2));
   }
-  .relay-choice .onboarding-intro h2 {
-    margin-bottom: 6px;
-  }
-  .relay-choice-form {
+  /* First launch: the middle scrolls so Continue is always on screen. */
+  .room-empty.relay-choice {
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    width: 100%;
-    max-width: 340px;
-    margin: 4px auto 10px;
-    text-align: left;
+    max-height: 100%;
+    padding: 0;
   }
-  .relay-choice-form .network-diagnostics {
+  .relay-choice-scroll {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-height: 0;
+    padding: 14px 18px 12px;
+    overflow-y: auto;
+  }
+  .relay-choice .onboarding-intro h2 {
+    margin: 0;
+  }
+  .relay-choice .onboarding-intro p {
+    max-width: none;
     margin-top: 4px;
+    font-size: 12px;
+    line-height: 1.4;
   }
-  .relay-choice-note {
-    margin: 8px 0 0;
+  .relay-options {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }
+  .relay-option {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    min-width: 0;
+    padding: 10px 12px;
+    border: 1px solid var(--glass-edge);
+    border-radius: 16px;
+    background: linear-gradient(180deg, var(--glass-hi), var(--glass-lo));
+    box-shadow: inset 0 1px 0 var(--glass-spec);
+    color: var(--text);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    transition:
+      border-color 0.15s ease,
+      background 0.15s ease;
+  }
+  .relay-option:hover {
+    border-color: var(--line-strong);
+  }
+  .relay-option:focus-visible {
+    outline: 2px solid var(--line-strong);
+    outline-offset: 2px;
+  }
+  .relay-option.active {
+    border-color: var(--accent);
+    background:
+      linear-gradient(180deg, var(--glass-spec), transparent 70%),
+      var(--mint-panel);
+  }
+  .relay-option strong {
+    color: var(--text-strong);
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .relay-option-copy {
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.35;
+  }
+  .relay-option-icon {
+    width: 22px;
+    height: 22px;
+    margin-bottom: 3px;
+    fill: none;
+    stroke: var(--muted);
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .relay-option.active .relay-option-icon {
+    stroke: var(--text-strong);
+  }
+  .relay-option-check {
+    position: absolute;
+    top: 12px;
+    right: 12px;
+    width: 16px;
+    height: 16px;
+    border: 1.5px solid var(--line-strong);
+    border-radius: 50%;
+    box-sizing: border-box;
+  }
+  .relay-option.active .relay-option-check {
+    border: 5px solid var(--accent);
+  }
+  .relay-choice-form {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 6px 8px;
+  }
+  .relay-choice-form > .settings-title,
+  .relay-choice-form > .settings-label-row,
+  .relay-choice-form > input[type="url"] {
+    grid-column: 1 / -1;
+  }
+  /* Opens upward: below it the scroll area would cut it off. */
+  .relay-choice-form .help-tip-bubble {
+    top: auto;
+    bottom: calc(100% + 6px);
+  }
+  .relay-choice-form .mini-action {
+    width: auto;
+    padding-inline: 14px;
+  }
+  .relay-choice-footer {
+    flex: none;
+    padding: 0 18px 12px;
     text-align: center;
+  }
+  .relay-choice-footer .send-btn {
+    width: 100%;
+    min-height: 42px;
+  }
+  .relay-choice-footer p {
+    margin: 8px 0 0;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+  }
+  .relay-choice-footer div p + p {
+    margin-top: 3px;
+  }
+  .relay-choice-footer p.ok {
+    color: var(--text-strong);
+  }
+  .relay-choice-footer p.err {
+    color: var(--danger);
   }
   .link-code.long {
     max-width: 100%;
