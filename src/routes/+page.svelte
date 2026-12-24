@@ -532,15 +532,17 @@
       // Check if we're already in a room (e.g. after restart).
       await refreshSyncGroups();
       await refreshRoom();
-      await refreshRelayStatus();
-      await refreshRecentClips();
-      await refreshPendingJoins();
-
+      // Listen before reading the status. The other way round, a connection
+      // made in between is missed and the light stays on "connecting".
       unlisteners.push(
         await listen<RelayStatusDto>("relay-status-changed", (e) => {
           relayStatus = e.payload;
         })
       );
+      await refreshRelayStatus();
+      await refreshRecentClips();
+      await refreshPendingJoins();
+
       unlisteners.push(
         await listen("roster-resynced-after-send", () => {
           showStatus(

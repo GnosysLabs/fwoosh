@@ -11,6 +11,8 @@ This project uses SemVer. Release tags should use the form `vX.Y.Z`.
 - Add original stereo sounds and a cyan-violet edge glow for sending and
   receiving clips and files. Settings includes previews and individual
   switches for sounds, transfer glow and the floating desktop devices.
+- The connection light no longer stays on "connecting" when Fwoosh connected
+  while its window was still loading.
 
 ## 0.2.3
 
