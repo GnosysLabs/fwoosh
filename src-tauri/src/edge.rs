@@ -395,17 +395,24 @@ fn run(win: WebviewWindow, rx: mpsc::Receiver<Message>) {
                     if id != *current {
                         continue;
                     }
+                    let mut sent = false;
                     if let (Some(g), Some(peer)) = (&group, recipient) {
                         if let Some(path) = mode.resolve(id, g, &peer) {
                             grant(win.app_handle().clone(), g.id.clone(), peer, path.clone());
+                            sent = true;
                         }
                     }
-                    dismiss(&win, &mut mode);
+                    // Let the page slide the device away, without blocking clicks.
+                    if sent && win.set_ignore_cursor_events(true).is_ok() {
+                        mode = Mode::Pulse(Instant::now());
+                    } else {
+                        dismiss(&win, &mut mode);
+                    }
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let expired = match &mode {
-                    Mode::Pulse(t) => Some(t.elapsed() > Duration::from_millis(760)),
+                    Mode::Pulse(t) => Some(t.elapsed() > Duration::from_millis(920)),
                     Mode::Pending(_, _, t) => Some(t.elapsed() > Duration::from_secs(1)),
                     _ => None,
                 };

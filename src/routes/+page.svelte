@@ -17,7 +17,7 @@
   import privacyPolicyMarkdown from "../../docs/privacy-policy.md?raw";
   import termsOfUseMarkdown from "../../docs/terms-of-use.md?raw";
   import { APP_VERSION } from "$lib/version";
-  import EdgeGlow from "$lib/EdgeGlow.svelte";
+  import EdgeField from "$lib/EdgeField.svelte";
 
   type Theme = "aurora" | "light" | "onyx" | "melanzana";
   type LegalDocument = "terms" | "privacy";
@@ -2340,7 +2340,7 @@
 {/snippet}
 
 {#if localPulse}
-  {#key localPulse}<EdgeGlow mode={localPulse.incoming ? "arrival" : "send"} />{/key}
+  {#key localPulse}<EdgeField mode={localPulse.incoming ? "arrival" : "send"} />{/key}
 {/if}
 <div class="card" class:mobile={isMobile} class:file-hover={fileHover} data-tauri-drag-region={isMobile ? undefined : ""}>
   <header class="header" data-tauri-drag-region={isMobile ? undefined : ""}>
@@ -2443,7 +2443,7 @@
                 "Drag a file to the right edge of your screen, then drop it on a paired device."}</p>
             {/if}
             <label>Transfer sounds <input type="checkbox" role="switch" bind:checked={soundEnabled} /></label>
-            <label>Transfer glow <input type="checkbox" role="switch" bind:checked={motionEnabled} /></label>
+            <label>Transfer animation <input type="checkbox" role="switch" bind:checked={motionEnabled} /></label>
             <p class="motion-hint">Your system’s reduced motion setting is on.</p>
             <div class="previews">
               <button class="mini-action" onclick={() => transferEffect(false, true)}

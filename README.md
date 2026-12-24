@@ -72,15 +72,15 @@ Current release: **v0.2.0**.
 ### Drag and Fwoosh (development build)
 
 On Windows and macOS, drag a single file to the right edge of your display
-while Fwoosh is running. Move back over a device in the strip and release
-when its row says **Release to send**. Move away to cancel. The strip shows
+while Fwoosh is running. Your devices wait just past the edge. Move back over
+one, and when it comes out to meet the file, release. Move away to cancel. You see the
 other devices in the active group. The receiving device still has to accept.
 If the file is declined or fails, the Fwoosh window opens to say so.
 
-Try both sounds and the edge glow in **Settings** with **Try send** and
+Try both sounds and the animation in **Settings** with **Try send** and
 **Try arrival**. These previews don't send anything. You can turn off
-**Drag and Fwoosh**, **Transfer sounds**, or **Transfer glow** independently.
-Reduced motion skips the transfer pulse and the device entrance animation.
+**Drag and Fwoosh**, **Transfer sounds**, or **Transfer animation** independently.
+Reduced motion skips the transfer animation and the device movement.
 
 ## Status
 
