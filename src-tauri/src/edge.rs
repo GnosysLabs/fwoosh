@@ -67,6 +67,33 @@ fn button_down() -> bool {
     unsafe { CGEventSourceButtonState(0, 0) }
 }
 
+/// Holding a file over any window makes macOS bring that window's app to the
+/// front after a moment. The strip only borrows the drag, so remember which
+/// app had the focus and give it back.
+#[cfg(target_os = "macos")]
+struct FrontApp(objc2::rc::Retained<objc2_app_kit::NSRunningApplication>);
+
+#[cfg(target_os = "macos")]
+impl FrontApp {
+    /// None when Fwoosh itself is in front, and so may stay there.
+    fn other() -> Option<Self> {
+        objc2::rc::autoreleasepool(|_| {
+            let app = objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication()?;
+            (app.processIdentifier() != std::process::id() as i32).then_some(Self(app))
+        })
+    }
+
+    fn restore(&self) {
+        use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
+        objc2::rc::autoreleasepool(|_| {
+            if NSRunningApplication::currentApplication().isActive() {
+                self.0
+                    .activateWithOptions(NSApplicationActivationOptions::empty());
+            }
+        })
+    }
+}
+
 fn play_sound(incoming: bool) {
     let wave: &'static [u8] = if incoming {
         include_bytes!("../../static/sounds/arrival.wav")
@@ -348,6 +375,8 @@ fn run(win: WebviewWindow, rx: mpsc::Receiver<Message>) {
     let mut travelled = false;
     let mut released = None;
     let mut left = None;
+    #[cfg(target_os = "macos")]
+    let mut front = None;
     loop {
         // Sleep indefinitely without a paired destination. No global hooks.
         let timeout = if matches!(mode, Mode::Idle) && group.is_none() {
@@ -387,6 +416,10 @@ fn run(win: WebviewWindow, rx: mpsc::Receiver<Message>) {
             Ok(Message::Enter(count)) => {
                 left = None;
                 if let Mode::Armed(bounds, anchor) = mode {
+                    #[cfg(target_os = "macos")]
+                    {
+                        front = FrontApp::other();
+                    }
                     if bounds.place(&win, STRIP).is_ok() {
                         mode = Mode::Open(bounds, Instant::now());
                         let _ = win.emit_to(
@@ -454,6 +487,10 @@ fn run(win: WebviewWindow, rx: mpsc::Receiver<Message>) {
                         dismiss(&win, &mut mode);
                     }
                     continue;
+                }
+                #[cfg(target_os = "macos")]
+                if let (Mode::Open(..), Some(app)) = (&mode, &front) {
+                    app.restore();
                 }
                 held = button_down();
                 // The OS can report button-up just before dispatching Drop.

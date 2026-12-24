@@ -256,7 +256,9 @@
   /* Each device waits partly past the edge, like a second display would. It
      comes out to meet the file, and leaves the same way with the file on it. */
   .slot {
-    flex: 0 0 108px;
+    /* A width, not a flex basis: WebKit ignores the basis when it sizes the row. */
+    flex: none;
+    width: 108px;
     display: flex;
     justify-content: flex-end;
     animation: arrive 420ms cubic-bezier(.22,.61,.36,1) var(--delay) both;
