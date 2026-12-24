@@ -147,7 +147,7 @@ pub fn run() {
             let legacy_roster_path = app_data.join("roster.bin");
             let groups_dir = app_data.join("groups");
             let settings_path = app_data.join("settings.json");
-            #[cfg(all(desktop, not(target_os = "macos")))]
+            #[cfg(target_os = "linux")]
             let is_first_launch = !settings_path.exists();
             if let Ok(mut gd) = state.groups_dir.try_lock() {
                 *gd = Some(groups_dir.clone());
@@ -241,25 +241,24 @@ pub fn run() {
                     })
                     .build(app)?;
 
-                // Windows hides newly installed tray icons in the overflow
-                // area by default. Make the first successful launch visible
-                // so Store users know Fwoosh opened. Later launches start in
-                // the tray on Windows (or minimized, with "Keep on taskbar"
-                // on) and minimized on Linux, so the popup never takes focus.
                 if let Some(win) = app.get_webview_window("main") {
+                    // Fwoosh has no start at sign-in, so on Windows every
+                    // launch is someone opening it: show the window. Straight
+                    // to the tray would look like nothing happened.
                     #[cfg(target_os = "windows")]
-                    let _ = win.set_shadow(false);
+                    {
+                        let _ = win.set_shadow(false);
+                        show_popup(app.handle());
+                    }
 
+                    // Linux shows the first launch and starts minimized after
+                    // that.
+                    #[cfg(target_os = "linux")]
                     if is_first_launch {
                         show_popup(app.handle());
                     } else {
-                        #[cfg(target_os = "windows")]
-                        commands::tray::dismiss(app.handle(), win);
-                        #[cfg(not(target_os = "windows"))]
-                        {
-                            let _ = win.minimize();
-                            let _ = win.show();
-                        }
+                        let _ = win.minimize();
+                        let _ = win.show();
                     }
                 }
             }

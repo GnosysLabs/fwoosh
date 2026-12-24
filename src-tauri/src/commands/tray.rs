@@ -47,7 +47,6 @@ pub(super) fn next_dismissal(settings: &mut AppSettings) -> Dismissal {
 }
 
 /// Send the window to the tray or the taskbar, whichever the person chose.
-/// Also used at startup, when the window hasn't been shown yet.
 #[cfg(target_os = "windows")]
 pub fn dismiss(app: &tauri::AppHandle, win: tauri::WebviewWindow) {
     let app = app.clone();
@@ -57,8 +56,6 @@ pub fn dismiss(app: &tauri::AppHandle, win: tauri::WebviewWindow) {
         match dismissal {
             Dismissal::Minimize => {
                 let _ = win.minimize();
-                // Does nothing unless the window is still hidden from startup.
-                let _ = win.show();
             }
             Dismissal::HideToTray { show_tip } => {
                 let _ = win.hide();

@@ -27,9 +27,9 @@ Security and reliability. Update every device in a group to get all of it.
   admin sees.
 - Settings survive a crash while saving.
 - Windows: closing Fwoosh hides it in the tray instead of leaving a taskbar
-  button, and it starts there too. Settings → Keep on taskbar brings the old
-  behavior back. Opening Fwoosh while it is already running shows the running
-  copy instead of starting a second one.
+  button. Settings → Keep on taskbar brings the old behavior back. Opening
+  Fwoosh always shows its window, and if it is already running that is the
+  running copy instead of a second one.
 - Windows: notifications from the Store version use the package's own identity.
 - Stricter checks on incoming messages, renames, file names and relay
   connections.
