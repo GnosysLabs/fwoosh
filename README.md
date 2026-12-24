@@ -75,6 +75,7 @@ On Windows and macOS, drag a single file to the right edge of your display
 while Fwoosh is running. Move back over a device in the strip and release
 when its row says **Release to send**. Move away to cancel. The strip shows
 other devices in the active group. The receiving device still has to accept.
+If the file is declined or fails, the Fwoosh window opens to say so.
 
 Try both sounds and the edge glow in **Settings** with **Try send** and
 **Try arrival**. These previews don't send anything. You can turn off

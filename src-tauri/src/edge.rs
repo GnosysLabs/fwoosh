@@ -1,5 +1,5 @@
 //! A non-activating desktop surface shared by file drops and transfer pulses.
-//! Only a held mouse button near the edge arms the narrow native drop target.
+//! Only a held mouse button brought to the edge arms the narrow drop target.
 //! The full panel requires a real OS file drag. Paths never come from JS.
 use crate::commands::{self, AppState};
 use serde::{Deserialize, Serialize};
@@ -307,6 +307,9 @@ fn run(win: WebviewWindow, rx: mpsc::Receiver<Message>) {
     let mut mode = Mode::Idle;
     let mut ticket = 0;
     let mut held = false;
+    // A press that starts at the edge is a click or a scrollbar drag. The
+    // sensor would open under it, so wait until the pointer comes from outside.
+    let mut travelled = false;
     let mut released = None;
     let mut left = None;
     loop {
@@ -428,6 +431,7 @@ fn run(win: WebviewWindow, rx: mpsc::Receiver<Message>) {
                     dismiss(&win, &mut mode);
                     continue;
                 }
+                travelled &= held;
                 if !held || group.is_none() {
                     dismiss(&win, &mut mode);
                     continue;
@@ -442,7 +446,9 @@ fn run(win: WebviewWindow, rx: mpsc::Receiver<Message>) {
                             continue;
                         };
                         let b = Bounds::edge(&m);
-                        if b.contains(p.x, p.y, SENSOR) && b.place(&win, SENSOR).is_ok() {
+                        if !b.contains(p.x, p.y, SENSOR) {
+                            travelled = true;
+                        } else if travelled && b.place(&win, SENSOR).is_ok() {
                             mode = Mode::Armed(b, b.device_anchor(p.y));
                         }
                     }

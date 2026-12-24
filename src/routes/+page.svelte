@@ -129,6 +129,8 @@
   let lastArrival = -Infinity;
   let edgeError = $state(false);
   const departed = new Set<string>();
+  // Sent from the screen edge, perhaps with the window hidden in the tray.
+  const edgeSends = new Set<string>();
   // Windows only: closing hides Fwoosh in the tray unless this is on.
   let traySupported = $state(false);
   let keepOnTaskbar = $state(false);
@@ -636,6 +638,7 @@
           query = "";
           transfers = {};
           departed.clear();
+          edgeSends.clear();
           expandedTransferIds = new Set();
           dismissedTransferIds = new Set();
           await refreshPendingFileOffers();
@@ -1028,6 +1031,10 @@
       clearStatus();
       const existing = transfers[transfer.session_id];
       const terminal = existing && isTerminalTransfer(existing);
+      if (fromEdge) {
+        if (!terminal) edgeSends.add(transfer.session_id);
+        else if (existing.status !== "complete") void showMainWindow();
+      }
       transfers = {
         ...transfers,
         [transfer.session_id]: {
@@ -1274,6 +1281,7 @@
     if (existing && isTerminalTransfer(existing)) return;
     const direction = normalizeTransferDirection(String(payload.direction ?? existing?.direction ?? "unknown"));
     const alreadyDeparted = departed.delete(sessionId);
+    edgeSends.delete(sessionId);
     if (direction === "incoming") transferEffect(true);
     if (direction === "outgoing" && !alreadyDeparted) transferEffect(false);
     transfers = {
@@ -1299,6 +1307,8 @@
 
   function failTransfer(p: FileTransferProgressDto) {
     departed.delete(p.session_id);
+    // Nobody is watching a send that started at the edge, so show why it stopped.
+    if (edgeSends.delete(p.session_id)) void showMainWindow();
     if (incomingFileOffer?.session_id === p.session_id) incomingFileOffer = null;
     if (dismissedTransferIds.has(p.session_id)) return;
     const existing = transfers[p.session_id];
