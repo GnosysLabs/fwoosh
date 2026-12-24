@@ -2339,3 +2339,32 @@ fn a_grant_for_a_long_history_moves_to_an_attachment() {
     let payload: PairingRosterPayload = postcard::from_bytes(&opened).unwrap();
     assert_eq!(payload.roster_chain.len(), 42);
 }
+
+#[test]
+fn closing_hides_to_the_tray_with_one_tip_unless_kept_on_the_taskbar() {
+    use super::tray::{next_dismissal, Dismissal};
+
+    // A settings file from before this setting existed gets the tray.
+    let mut settings: AppSettings =
+        serde_json::from_str(r#"{"device_label":null,"stun_servers":[]}"#).unwrap();
+    assert_eq!(
+        next_dismissal(&mut settings),
+        Dismissal::HideToTray { show_tip: true }
+    );
+    assert_eq!(
+        next_dismissal(&mut settings),
+        Dismissal::HideToTray { show_tip: false }
+    );
+
+    // Staying on the taskbar doesn't use up the tip.
+    let mut settings = AppSettings {
+        keep_on_taskbar: true,
+        ..AppSettings::default()
+    };
+    assert_eq!(next_dismissal(&mut settings), Dismissal::Minimize);
+    settings.keep_on_taskbar = false;
+    assert_eq!(
+        next_dismissal(&mut settings),
+        Dismissal::HideToTray { show_tip: true }
+    );
+}

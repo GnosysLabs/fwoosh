@@ -65,6 +65,7 @@ pub use history_commands::{
     copy_to_clipboard, delete_all_clips, delete_clip, recent_clips, search_clips, ClipDto,
 };
 pub mod transfer;
+pub mod tray;
 
 use crate::crypto::{self, DeviceKeypairs, StorePolicy};
 use crate::network::{self, InvitationRecord, InvitationStore};
@@ -522,9 +523,18 @@ pub fn dismiss_main_window(app: tauri::AppHandle) -> Result<(), String> {
             .get_webview_window("main")
             .ok_or_else(|| "main window not found".to_string())?;
 
-        // Minimize rather than hide so the app keeps its Dock/taskbar button.
-        // A hidden window drops out of the Windows and Linux taskbars.
-        return win.minimize().map_err(|e| e.to_string());
+        // Windows hides to the tray unless the person chose the taskbar.
+        #[cfg(target_os = "windows")]
+        {
+            tray::dismiss(&app, win);
+            Ok(())
+        }
+
+        // Elsewhere, minimize so the app keeps its Dock/taskbar button. macOS
+        // has no tray icon here, and many Linux desktops don't show one, so a
+        // hidden window could be impossible to get back.
+        #[cfg(not(target_os = "windows"))]
+        win.minimize().map_err(|e| e.to_string())
     }
 
     #[cfg(mobile)]
@@ -553,10 +563,32 @@ pub fn notify_incoming_clip(
     } else {
         preview
     };
+    show_notification(
+        &app,
+        "Fwoosh",
+        &format!("{sender}: {preview}\nOpen Fwoosh to copy"),
+    )
+}
+
+pub(crate) fn show_notification(
+    app: &tauri::AppHandle,
+    title: &str,
+    body: &str,
+) -> Result<(), String> {
+    // The Store package has its own notification identity, while the plugin
+    // always sends under the plain app identifier.
+    #[cfg(target_os = "windows")]
+    if let Some(app_id) = tray::packaged_app_id() {
+        return tauri_winrt_notification::Toast::new(&app_id)
+            .title(title)
+            .text1(body)
+            .show()
+            .map_err(|e| e.to_string());
+    }
     app.notification()
         .builder()
-        .title("Fwoosh")
-        .body(format!("{sender}: {preview}\nOpen Fwoosh to copy"))
+        .title(title)
+        .body(body)
         .show()
         .map_err(|e| e.to_string())
 }

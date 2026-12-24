@@ -119,6 +119,11 @@
   let networkDiagnostics = $state<FileTransferConnectivityDiagnosticsDto | null>(null);
   let networkDiagnosticsError = $state("");
   let isMobile = $state(false);
+  // Windows only: closing hides Fwoosh in the tray unless this is on.
+  let traySupported = $state(false);
+  let keepOnTaskbar = $state(false);
+  let savingKeepOnTaskbar = $state(false);
+  let closesToTray = $derived(traySupported && !keepOnTaskbar);
   let scanningPairingCode = $state(false);
   let scanFeedback = $state("");
   let scanFeedbackTarget = $state<"join" | "new-group" | null>(null);
@@ -433,6 +438,15 @@
         isMobile = currentPlatform === "android" || currentPlatform === "ios";
       } catch {
         isMobile = false;
+      }
+      try {
+        const windowSettings = await invoke<{ tray_supported: boolean; keep_on_taskbar: boolean }>(
+          "window_settings"
+        );
+        traySupported = windowSettings.tray_supported;
+        keepOnTaskbar = windowSettings.keep_on_taskbar;
+      } catch {
+        traySupported = false;
       }
       try {
         deviceLabel = await invoke<string>("suggest_device_label");
@@ -1431,7 +1445,21 @@
     await copyText(pairingUri, "Code copied");
   }
 
-  async function minimizePopup() {
+  async function toggleKeepOnTaskbar() {
+    if (savingKeepOnTaskbar) return;
+    const keep = !keepOnTaskbar;
+    savingKeepOnTaskbar = true;
+    try {
+      await invoke("set_keep_on_taskbar", { keep });
+      keepOnTaskbar = keep;
+    } catch (e) {
+      showStatus("err", String(e));
+    } finally {
+      savingKeepOnTaskbar = false;
+    }
+  }
+
+  async function dismissPopup() {
     settingsOpen = false;
     if (isMobile) return;
     await invoke("dismiss_main_window");
@@ -1998,7 +2026,7 @@
         closeDevicesView();
         return;
       }
-      if (!isMobile) void minimizePopup();
+      if (!isMobile) void dismissPopup();
     }
   }
 
@@ -2273,9 +2301,10 @@
         </svg>
       </button>
       {#if !isMobile}
-        <button class="icon-btn minimize-btn" aria-label="Minimize Fwoosh" title="Minimize Fwoosh" onclick={minimizePopup}>
+        {@const dismissLabel = closesToTray ? "Close to tray" : "Minimize Fwoosh"}
+        <button class="icon-btn minimize-btn" aria-label={dismissLabel} title={dismissLabel} onclick={dismissPopup}>
           <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M6 12h12" />
+            <path d={closesToTray ? "M7 7l10 10M17 7 7 17" : "M6 12h12"} />
           </svg>
         </button>
       {/if}
@@ -2384,6 +2413,26 @@
               </div>
             {/if}
           </div>
+          {#if traySupported}
+            <div class="settings-section settings-window">
+              <div>
+                <div class="settings-title" id="keep-on-taskbar-label">Keep on taskbar</div>
+                <p class="settings-help" id="keep-on-taskbar-help">
+                  {keepOnTaskbar
+                    ? "Closing Fwoosh minimizes it to the taskbar."
+                    : "Closing Fwoosh hides it in the tray, near the clock."}
+                </p>
+              </div>
+              <button
+                class="switch"
+                role="switch"
+                aria-checked={keepOnTaskbar}
+                aria-labelledby="keep-on-taskbar-label"
+                aria-describedby="keep-on-taskbar-help"
+                onclick={toggleKeepOnTaskbar}
+              ></button>
+            </div>
+          {/if}
           <details class="settings-section settings-advanced">
             <summary class="settings-title">Advanced</summary>
             <div class="settings-advanced-body">
@@ -9757,6 +9806,13 @@
     padding: 10px 0;
     border-top: 1px solid var(--line-soft);
   }
+  .card .settings-section.settings-window {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+  }
+
   .setting-line > div {
     display: flex;
     flex-direction: column;

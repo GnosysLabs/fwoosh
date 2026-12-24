@@ -80,7 +80,16 @@ fn restart_relay_subscribers(app: &tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let builder = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // Opening Fwoosh again (Start menu, a pinned icon) brings back the window
+    // hidden in the tray rather than starting a second copy. This has to be
+    // the first plugin. Debug builds skip it so they run beside an installed
+    // Fwoosh.
+    #[cfg(all(target_os = "windows", not(debug_assertions)))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        show_popup(app);
+    }));
+    let builder = builder
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
@@ -234,9 +243,9 @@ pub fn run() {
 
                 // Windows hides newly installed tray icons in the overflow
                 // area by default. Make the first successful launch visible
-                // so Store users know Fwoosh opened. Later launches start
-                // minimized, so the taskbar button is there without the popup
-                // taking focus.
+                // so Store users know Fwoosh opened. Later launches start in
+                // the tray on Windows (or minimized, with "Keep on taskbar"
+                // on) and minimized on Linux, so the popup never takes focus.
                 if let Some(win) = app.get_webview_window("main") {
                     #[cfg(target_os = "windows")]
                     let _ = win.set_shadow(false);
@@ -244,8 +253,13 @@ pub fn run() {
                     if is_first_launch {
                         show_popup(app.handle());
                     } else {
-                        let _ = win.minimize();
-                        let _ = win.show();
+                        #[cfg(target_os = "windows")]
+                        commands::tray::dismiss(app.handle(), win);
+                        #[cfg(not(target_os = "windows"))]
+                        {
+                            let _ = win.minimize();
+                            let _ = win.show();
+                        }
                     }
                 }
             }
@@ -255,8 +269,8 @@ pub fn run() {
         .on_window_event(|window, event| {
             #[cfg(desktop)]
             {
-                // Keep the process alive: macOS minimizes to its Dock, while
-                // tray-oriented desktop platforms hide the popup.
+                // Keep the process alive: Windows hides the popup in the tray
+                // (or minimizes it, if the person prefers), others minimize.
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
                     let _ = commands::dismiss_main_window(window.app_handle().clone());
@@ -331,6 +345,8 @@ pub fn run() {
             commands::dismiss_main_window,
             commands::show_main_window,
             commands::notify_incoming_clip,
+            commands::tray::window_settings,
+            commands::tray::set_keep_on_taskbar,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Fwoosh")
