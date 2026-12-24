@@ -6,6 +6,9 @@ This project uses SemVer. Release tags should use the form `vX.Y.Z`.
 
 ## Unreleased
 
+- The connection light no longer stays on "connecting" when Fwoosh connected
+  while its window was still loading.
+
 ## 0.2.3
 
 Security and reliability. Update every device in a group to get all of it.
