@@ -69,13 +69,13 @@ Current release: **v0.2.0**.
    encrypted WebRTC signaling over ntfy, then streams the file directly to the
    selected paired device over a WebRTC data channel.
 
-### Drag and Fwoosh (development build)
+### Drag and Fwoosh
 
 On Windows and macOS, drag a single file to the right edge of your display
-while Fwoosh is running. Your devices wait just past the edge. Move back over
-one, and when it comes out to meet the file, release. Move away to cancel. You see the
-other devices in the active group. The receiving device still has to accept.
-If the file is declined or fails, the Fwoosh window opens to say so.
+while Fwoosh is running. The other devices in the active group wait just past
+the edge. Move back over one, and when it comes out to meet the file, release.
+Move away to cancel. The receiving device still has to accept. If the file is
+declined or fails, the Fwoosh window opens to say so.
 
 Try both sounds and the animation in **Settings** with **Try send** and
 **Try arrival**. These previews don't send anything. You can turn off
