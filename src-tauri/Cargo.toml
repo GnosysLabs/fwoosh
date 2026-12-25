@@ -93,8 +93,8 @@ zbus-secret-service-keyring-store = { version = "1.0.0", features = ["crypto-rus
 windows-native-keyring-store = "1.1.0"
 windows-core = "0.62"
 windows = { version = "0.62", features = [
-    "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_Packaging_Appx",
-    "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole",
+    "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi",
+    "Win32_Storage_Packaging_Appx", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole",
     "Win32_System_SystemServices", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

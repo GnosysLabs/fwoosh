@@ -4,10 +4,13 @@ use super::{Message, Sender};
 use std::{cell::Cell, ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
 use tauri::{Emitter, WebviewWindow};
 use windows::{
-    core::{implement, w, Ref, Result},
+    core::{implement, w, Ref, Result, BOOL},
     Win32::{
         Foundation::{HWND, POINT, POINTL},
-        Graphics::Gdi::ScreenToClient,
+        Graphics::{
+            Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED},
+            Gdi::ScreenToClient,
+        },
         System::{
             Com::{IDataObject, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL},
             Ole::{
@@ -144,6 +147,17 @@ pub(super) fn install(win: &WebviewWindow, tx: Sender) -> tauri::Result<()> {
         active: Cell::new(false),
     }
     .into();
+    // Windows grows a window from its centre as it opens, which pulls the strip
+    // off the screen edge. The page has its own entrance.
+    let off = BOOL(1);
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&raw const off).cast(),
+            size_of::<BOOL>() as u32,
+        )
+    };
     // This overlay only renders. Its WebView2 renderer can intercept OLE
     // without forwarding DragEnter. Disable input on its container so the
     // outer HWND owns the full gesture, including the resize under the cursor.
