@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "edge",
+  "description": "Receive local events for the transient device strip and light trails",
+  "platforms": ["windows", "macOS"],
+  "windows": ["edge"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}

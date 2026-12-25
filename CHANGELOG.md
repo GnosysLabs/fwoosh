@@ -6,6 +6,11 @@ This project uses SemVer. Release tags should use the form `vX.Y.Z`.
 
 ## Unreleased
 
+- Drag and Fwoosh on Windows and macOS. Drag one file to the right edge
+  of a display and drop it on a paired device in the active group.
+- Add original stereo sounds and a short magnetic animation for sending and
+  receiving clips and files. Settings includes previews and individual
+  switches for sounds, the animation and the desktop devices.
 - The connection light no longer stays on "connecting" when Fwoosh connected
   while its window was still loading.
 

@@ -9,6 +9,8 @@ pub mod pairing;
 pub mod pq;
 pub mod roster;
 pub mod store;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+mod edge;
 
 use commands::AppState;
 use std::sync::Arc;
@@ -201,6 +203,10 @@ pub fn run() {
             }
 
             app.manage(state.clone());
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            if let Err(error) = edge::install(app) {
+                eprintln!("Desktop effects unavailable: {error}");
+            }
 
             // On mobile, this same helper is called on `RunEvent::Resumed`.
             // It reconnects through the normal relay catch-up path without a
@@ -268,6 +274,13 @@ pub fn run() {
         .on_window_event(|window, event| {
             #[cfg(desktop)]
             {
+                if window.label() != "main" {
+                    #[cfg(any(target_os = "windows", target_os = "macos"))]
+                    if let WindowEvent::DragDrop(drag) = event {
+                        edge::drag(window.app_handle(), drag);
+                    }
+                    return;
+                }
                 // Keep the process alive: Windows hides the popup in the tray
                 // (or minimizes it, if the person prefers), others minimize.
                 if let WindowEvent::CloseRequested { api, .. } = event {
@@ -293,6 +306,13 @@ pub fn run() {
         .on_webview_event(|webview, event| {
             #[cfg(desktop)]
             {
+                if webview.label() != "main" {
+                    #[cfg(any(target_os = "windows", target_os = "macos"))]
+                    if let WebviewEvent::DragDrop(drag) = event {
+                        edge::drag(webview.app_handle(), drag);
+                    }
+                    return;
+                }
                 if let WebviewEvent::DragDrop(DragDropEvent::Drop { paths, .. }) = event {
                     grant_dropped_paths(webview.app_handle().clone(), paths);
                 }
@@ -301,6 +321,12 @@ pub fn run() {
             let _ = (webview, event);
         })
         .invoke_handler(tauri::generate_handler![
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            edge::configure_edge,
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            edge::edge_target,
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            edge::transfer_effect,
             commands::sync_groups::create_room,
             commands::sync_groups::create_sync_group,
             commands::pairing_commands::create_link_code,
