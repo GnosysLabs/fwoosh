@@ -2013,7 +2013,7 @@ dependencies = [
 
 [[package]]
 name = "fwoosh"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "android-native-keyring-store",
  "apple-native-keyring-store",

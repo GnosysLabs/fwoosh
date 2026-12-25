@@ -6,6 +6,10 @@ This project uses SemVer. Release tags should use the form `vX.Y.Z`.
 
 ## Unreleased
 
+## 0.3.0
+
+Includes everything in 0.2.3, which wasn't published on its own.
+
 - Drag and Fwoosh on Windows and macOS. Drag one file to the right edge
   of a display and drop it on a paired device in the active group.
 - Add original stereo sounds and a short magnetic animation for sending and
