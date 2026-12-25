@@ -68,29 +68,110 @@ fn button_down() -> bool {
 }
 
 /// Holding a file over any window makes macOS bring that window's app to the
-/// front after a moment. The strip only borrows the drag, so remember which
-/// app had the focus and give it back.
+/// front after a moment. The strip only borrows the drag, so this remembers
+/// what was in front and puts everything back.
 #[cfg(target_os = "macos")]
-struct FrontApp(objc2::rc::Retained<objc2_app_kit::NSRunningApplication>);
+struct Front {
+    app: objc2::rc::Retained<objc2_app_kit::NSRunningApplication>,
+    /// The window right above Fwoosh's own, while that one is on screen.
+    above: Option<isize>,
+    /// Checks left in which to put the window back after a switch.
+    disturbed: u8,
+}
 
 #[cfg(target_os = "macos")]
-impl FrontApp {
+impl Front {
     /// None when Fwoosh itself is in front, and so may stay there.
-    fn other() -> Option<Self> {
-        objc2::rc::autoreleasepool(|_| {
-            let app = objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication()?;
-            (app.processIdentifier() != std::process::id() as i32).then_some(Self(app))
+    fn other(win: &WebviewWindow) -> Option<Self> {
+        let app = objc2::rc::autoreleasepool(|_| {
+            objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication()
+        })?;
+        (app.processIdentifier() != std::process::id() as i32).then(|| Self {
+            app,
+            above: with_main_window(win, |main| window_above(main.windowNumber())).flatten(),
+            disturbed: 0,
         })
     }
 
-    fn restore(&self) {
-        use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
-        objc2::rc::autoreleasepool(|_| {
-            if NSRunningApplication::currentApplication().isActive() {
-                self.0
-                    .activateWithOptions(NSApplicationActivationOptions::empty());
+    /// Call repeatedly. Focus is only taken back while a file is over the
+    /// strip, so that Fwoosh can still come forward to report a problem.
+    fn restore(&mut self, win: &WebviewWindow, dragging: bool) {
+        if !dragging && self.disturbed == 0 {
+            return;
+        }
+        let active = objc2::rc::autoreleasepool(|_| {
+            objc2_app_kit::NSRunningApplication::currentApplication().isActive()
+        });
+        if active && dragging {
+            objc2::rc::autoreleasepool(|_| {
+                let options = objc2_app_kit::NSApplicationActivationOptions::empty();
+                self.app.activateWithOptions(options);
+            });
+            self.disturbed = 10;
+        } else if active {
+            self.disturbed -= 1;
+        } else if self.disturbed > 0 {
+            // The other app is back. Switching also raised Fwoosh's window.
+            self.disturbed = 0;
+            if let Some(above) = self.above {
+                with_main_window(win, move |main| {
+                    main.orderWindow_relativeTo(objc2_app_kit::NSWindowOrderingMode::Below, above);
+                });
             }
-        })
+        }
+    }
+}
+
+/// Run on the UI thread with the main window, unless it is hidden or minimized.
+#[cfg(target_os = "macos")]
+fn with_main_window<T: Send + 'static>(
+    win: &WebviewWindow,
+    f: impl FnOnce(&objc2_app_kit::NSWindow) -> T + Send + 'static,
+) -> Option<T> {
+    let main = win.app_handle().get_webview_window("main")?;
+    let (tx, rx) = mpsc::channel();
+    let window = main.clone();
+    main.run_on_main_thread(move || {
+        let Ok(pointer) = window.ns_window() else {
+            return;
+        };
+        // SAFETY: `window` keeps the NSWindow alive, and this is its thread.
+        let native = unsafe { &*pointer.cast::<objc2_app_kit::NSWindow>() };
+        if native.isVisible() && !native.isMiniaturized() {
+            let _ = tx.send(f(native));
+        }
+    })
+    .ok()?;
+    rx.recv_timeout(Duration::from_millis(200)).ok()
+}
+
+/// The number of the window right above this one, in any app.
+#[cfg(target_os = "macos")]
+fn window_above(number: isize) -> Option<isize> {
+    use std::ffi::c_void;
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGWindowListCreate(option: u32, window: u32) -> *const c_void;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFArrayGetCount(array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(array: *const c_void, index: isize) -> *const c_void;
+        fn CFRelease(object: *const c_void);
+    }
+    const ON_SCREEN_ABOVE_WINDOW: u32 = 1 << 1;
+    let number = u32::try_from(number).ok()?;
+    // SAFETY: the array holds plain window numbers, front to back, and is
+    // released once after its last use.
+    unsafe {
+        let list = CGWindowListCreate(ON_SCREEN_ABOVE_WINDOW, number);
+        if list.is_null() {
+            return None;
+        }
+        let count = CFArrayGetCount(list);
+        let above = (count > 0).then(|| CFArrayGetValueAtIndex(list, count - 1) as isize);
+        CFRelease(list);
+        above
     }
 }
 
@@ -418,7 +499,7 @@ fn run(win: WebviewWindow, rx: mpsc::Receiver<Message>) {
                 if let Mode::Armed(bounds, anchor) = mode {
                     #[cfg(target_os = "macos")]
                     {
-                        front = FrontApp::other();
+                        front = Front::other(&win);
                     }
                     if bounds.place(&win, STRIP).is_ok() {
                         mode = Mode::Open(bounds, Instant::now());
@@ -477,6 +558,10 @@ fn run(win: WebviewWindow, rx: mpsc::Receiver<Message>) {
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                #[cfg(target_os = "macos")]
+                if let Some(front) = &mut front {
+                    front.restore(&win, matches!(mode, Mode::Open(..) | Mode::Pending(..)));
+                }
                 let expired = match &mode {
                     Mode::Pulse(t) => Some(t.elapsed() > Duration::from_millis(920)),
                     Mode::Pending(_, _, t) => Some(t.elapsed() > Duration::from_secs(1)),
@@ -487,10 +572,6 @@ fn run(win: WebviewWindow, rx: mpsc::Receiver<Message>) {
                         dismiss(&win, &mut mode);
                     }
                     continue;
-                }
-                #[cfg(target_os = "macos")]
-                if let (Mode::Open(..), Some(app)) = (&mode, &front) {
-                    app.restore();
                 }
                 held = button_down();
                 // The OS can report button-up just before dispatching Drop.
