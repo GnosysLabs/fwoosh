@@ -694,6 +694,75 @@ async fn accepting_incoming_transfer_is_hidden_from_pending_offers_and_cannot_be
 }
 
 #[tokio::test]
+async fn unanswered_offer_reopens_unless_the_transfer_is_gone() {
+    let store = HistoryStore::open(Path::new(":memory:"), &[12u8; 32]).unwrap();
+    let state = Arc::new(AppState::new(DeviceKeypairs::generate(), store));
+    let dir = tempfile::tempdir().unwrap();
+    let session_id = "66666666666666666666666666666666";
+    let sender_id = crypto::Ed25519PubKey([6u8; 32]);
+    let pending = PendingIncomingTransfer {
+        network_id: "group-a".to_string(),
+        sender_id: sender_id.clone(),
+        file_name: "again.zip".to_string(),
+        size: 42,
+        content_key: [3u8; 32],
+        nonce_prefix: [4u8; FILE_NONCE_PREFIX_LEN],
+        offer_sdp_json: "{}".to_string(),
+        timeout_token: 300,
+    };
+    let part_path = dir.path().join("again.zip.fwoosh-part");
+    std::fs::write(&part_path, b"half").unwrap();
+    let peer = new_peer_connection(vec!["stun:127.0.0.1:3478".into()], None)
+        .await
+        .unwrap();
+    state.file_transfers.lock().await.insert(
+        session_id.to_string(),
+        TransferRecord::Incoming(IncomingTransfer {
+            sender_id,
+            peer,
+            part_path: part_path.clone(),
+            timeout_token: 301,
+        }),
+    );
+
+    // An older attempt must not touch the current one.
+    reopen_unanswered_offer(&state, session_id, 299, pending.clone()).await;
+    assert!(part_path.exists());
+    assert!(collect_pending_file_offers(&state).await.is_empty());
+
+    reopen_unanswered_offer(&state, session_id, 301, pending.clone()).await;
+    assert!(!part_path.exists());
+    assert_eq!(collect_pending_file_offers(&state).await.len(), 1);
+    assert!(
+        begin_accepting_pending_transfer(&state, "group-a", session_id)
+            .await
+            .is_ok()
+    );
+
+    // Cancelled while the answer was being sent: don't bring it back.
+    state.file_transfers.lock().await.clear();
+    reopen_unanswered_offer(&state, session_id, 301, pending).await;
+    assert!(state.file_transfers.lock().await.is_empty());
+}
+
+#[test]
+fn stale_part_is_removed_but_not_one_in_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let part = dir.path().join("Movie.mp4.fwoosh-part");
+    std::fs::write(&part, b"half").unwrap();
+    let in_use = [dir.path().join("movie.mp4.fwoosh-part")];
+    assert!(remove_stale_part(&part, &in_use).is_err());
+    assert!(part.exists());
+    assert!(remove_stale_part(&part, &[]).is_ok());
+    assert!(!part.exists());
+    assert!(remove_stale_part(&part, &[]).is_ok());
+
+    std::fs::create_dir(&part).unwrap();
+    assert!(remove_stale_part(&part, &[]).is_ok());
+    assert!(part.is_dir());
+}
+
+#[tokio::test]
 async fn restoring_accepting_transfer_reexposes_offer_unless_cancelled_or_timed_out() {
     let store = HistoryStore::open(Path::new(":memory:"), &[11u8; 32]).unwrap();
     let state = Arc::new(AppState::new(DeviceKeypairs::generate(), store));

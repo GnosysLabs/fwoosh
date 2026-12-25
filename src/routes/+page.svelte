@@ -145,6 +145,8 @@
   let sendingFile = $state(false);
   let incomingFileOffer = $state<FileOfferDto | null>(null);
   let acceptingSessionId = $state<string | null>(null);
+  // Why the last try to save an offer failed. The dialog covers the status line.
+  let offerError = $state<{ session_id: string; text: string } | null>(null);
   let acceptingFile = $derived(acceptingSessionId !== null);
   let transfers = $state<Record<string, TransferView>>({});
   let expandedTransferIds = $state<Set<string>>(new Set());
@@ -1070,6 +1072,7 @@
     }
     const offer = incomingFileOffer;
     acceptingSessionId = offer.session_id;
+    offerError = null;
     try {
       const transfer = await invoke<TransferDto>("accept_file_transfer", {
         sessionId: offer.session_id,
@@ -1096,7 +1099,16 @@
       incomingFileOffer = null;
       activeView = "compose";
     } catch (e) {
+      // The offer stays open after a failed save, so go back to asking.
+      const existing = transfers[offer.session_id];
+      if (existing && !isTerminalTransfer(existing)) {
+        transfers = {
+          ...transfers,
+          [offer.session_id]: { ...existing, status: "waiting", message: "Waiting for your response" },
+        };
+      }
       if (String(e) !== "Save cancelled") {
+        offerError = { session_id: offer.session_id, text: String(e) };
         showStatus("err", String(e));
       }
     } finally {
@@ -3832,6 +3844,9 @@
             From {incomingFileOffer.sender_label} · {formatBytes(incomingFileOffer.size)}
           </span>
         </div>
+        {#if offerError?.session_id === incomingFileOffer.session_id}
+          <p class="status err" role="alert">Couldn’t save it yet: {offerError.text}</p>
+        {/if}
         <div class="dialog-actions">
           <button class="ghost" onclick={rejectIncomingFile} disabled={groupTransitionBusy}>
             Decline

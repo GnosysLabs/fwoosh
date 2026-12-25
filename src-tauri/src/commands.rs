@@ -104,10 +104,10 @@ pub use transfer::{
 use transfer::{
     begin_accepting_pending_transfer, cleanup_transfer, cleanup_transfer_if_timeout_token,
     collect_pending_file_offers, completed_received_file_path,
-    ensure_receive_destination_available, finalize_received_file_no_overwrite,
-    remember_completed_received_file, remove_transfer_matching_sender,
-    restore_accepting_pending_transfer, safe_default_file_name, take_accepting_pending_transfer,
-    take_pending_for_rejection, take_transfer,
+    ensure_receive_destination_available, finalize_received_file_no_overwrite, new_peer_connection,
+    remember_completed_received_file, remove_stale_part, remove_transfer_matching_sender,
+    reopen_unanswered_offer, restore_accepting_pending_transfer, safe_default_file_name,
+    take_accepting_pending_transfer, take_pending_for_rejection, take_transfer,
 };
 use transfer::{
     cancel_all_transfers, cancel_transfers_not_in_roster, decode_file_signal,

@@ -44,7 +44,8 @@ pub(super) use webrtc::{cancel_all_transfers, cancel_transfers_not_in_roster};
 pub(super) use webrtc::{
     cleanup_transfer, cleanup_transfer_if_timeout_token, completed_received_file_path,
     ensure_receive_destination_available, finalize_received_file_no_overwrite, ice_servers,
-    remember_completed_received_file, remove_transfer_matching_sender, take_transfer,
+    new_peer_connection, remember_completed_received_file, remove_stale_part,
+    remove_transfer_matching_sender, take_transfer,
 };
 
 pub(super) fn safe_default_file_name(file_name: &str) -> String {
@@ -701,6 +702,47 @@ pub(super) async fn restore_accepting_pending_transfer(
     }
 }
 
+/// Undo an accept whose answer couldn't be sent. Does nothing when the
+/// transfer was cancelled or cleared in the meantime.
+pub(super) async fn reopen_unanswered_offer(
+    state: &Arc<AppState>,
+    session_id: &str,
+    timeout_token: u64,
+    pending: PendingIncomingTransfer,
+) {
+    let incoming = {
+        let mut transfers = state.file_transfers.lock().await;
+        let current = matches!(
+            transfers.get(session_id),
+            Some(TransferRecord::Incoming(incoming)) if incoming.timeout_token == timeout_token
+        );
+        if !current {
+            return;
+        }
+        // Swap the record before closing the connection, so that its close
+        // handler doesn't report the reopened offer as failed.
+        transfers.insert(
+            session_id.to_string(),
+            TransferRecord::PendingIncoming(pending),
+        )
+    };
+    cleanup_transfer_record(incoming).await;
+}
+
+#[cfg(desktop)]
+async fn active_part_paths(state: &Arc<AppState>) -> Vec<PathBuf> {
+    state
+        .file_transfers
+        .lock()
+        .await
+        .values()
+        .filter_map(|record| match record {
+            TransferRecord::Incoming(incoming) => Some(incoming.part_path.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 pub(super) async fn take_accepting_pending_transfer(
     state: &Arc<AppState>,
     network_id: &str,
@@ -779,12 +821,15 @@ pub async fn accept_file_transfer(
         }
     };
     #[cfg(desktop)]
+    let parts_in_use = active_part_paths(state.inner()).await;
+    #[cfg(desktop)]
     let (final_path, final_destination, part_path) = match (|| {
         let save_path = save_destination
             .into_path()
             .map_err(|_| "dialog returned an invalid local file path".to_string())?;
         ensure_receive_destination_available(&save_path)?;
         let part_path = part_path_for(&save_path);
+        remove_stale_part(&part_path, &parts_in_use)?;
         ensure_receive_destination_available(&part_path)?;
         Ok::<_, String>((Some(save_path), None, part_path))
     })() {
@@ -1024,7 +1069,9 @@ pub async fn accept_file_transfer(
     )
     .await
     {
-        cleanup_transfer(state.inner(), &session_id).await;
+        // The sender never got the answer and is still waiting, so keep the
+        // offer open for another try instead of leaving both sides stuck.
+        reopen_unanswered_offer(state.inner(), &session_id, timeout_token, pending).await;
         return Err(e);
     }
     spawn_transfer_timeout(

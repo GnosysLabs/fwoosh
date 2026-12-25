@@ -278,7 +278,7 @@ pub(crate) fn install_peer_state_handler(
                                 &state,
                                 &session_id,
                                 timeout_token,
-                                "Direct connection was lost. A VPN or restrictive NAT may be interfering.",
+                                "Direct connection was lost. The other device may have gone offline or closed Fwoosh, or a VPN or restrictive NAT may be interfering.",
                             )
                             .await;
                         }
@@ -648,6 +648,22 @@ pub(crate) fn part_path_for(path: &Path) -> PathBuf {
     let mut part = path.as_os_str().to_os_string();
     part.push(".fwoosh-part");
     PathBuf::from(part)
+}
+
+/// Remove a partial download left behind when Fwoosh stopped mid-transfer. It
+/// can't be resumed, and it would block saving that file under the same name.
+#[cfg(desktop)]
+pub(crate) fn remove_stale_part(part_path: &Path, in_use: &[PathBuf]) -> Result<(), String> {
+    // Windows and macOS usually ignore case in file names.
+    let key = |path: &Path| path.to_string_lossy().to_lowercase();
+    if in_use.iter().any(|path| key(path) == key(part_path)) {
+        return Err("another transfer is already saving to that path; choose a new name".into());
+    }
+    match std::fs::symlink_metadata(part_path) {
+        Ok(found) if found.is_file() => std::fs::remove_file(part_path)
+            .map_err(|e| format!("could not remove an unfinished download: {e}")),
+        _ => Ok(()),
+    }
 }
 
 pub(crate) fn ensure_receive_destination_available(path: &Path) -> Result<(), String> {

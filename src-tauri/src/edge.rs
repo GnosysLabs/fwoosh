@@ -551,6 +551,8 @@ fn run(win: WebviewWindow, rx: mpsc::Receiver<Message>) {
                     }
                     // Let the page slide the device away, without blocking clicks.
                     if sent && win.set_ignore_cursor_events(true).is_ok() {
+                        // This drag is over, even if the button still reads as down.
+                        travelled = false;
                         mode = Mode::Pulse(Instant::now());
                     } else {
                         dismiss(&win, &mut mode);
@@ -571,7 +573,11 @@ fn run(win: WebviewWindow, rx: mpsc::Receiver<Message>) {
                     if done {
                         dismiss(&win, &mut mode);
                     }
-                    continue;
+                    // Keep following the pointer during an effect, so that a
+                    // drag that reaches the edge meanwhile still opens the strip.
+                    if done || !matches!(mode, Mode::Pulse(_)) {
+                        continue;
+                    }
                 }
                 held = button_down();
                 // The OS can report button-up just before dispatching Drop.
@@ -590,21 +596,30 @@ fn run(win: WebviewWindow, rx: mpsc::Receiver<Message>) {
                     continue;
                 }
                 travelled &= held;
+                let effect = matches!(mode, Mode::Pulse(_));
                 if !held || group.is_none() {
-                    dismiss(&win, &mut mode);
+                    if !effect {
+                        dismiss(&win, &mut mode);
+                    }
                     continue;
                 }
                 let Some((p, m)) = cursor(&win) else {
-                    dismiss(&win, &mut mode);
+                    if !effect {
+                        dismiss(&win, &mut mode);
+                    }
                     continue;
                 };
                 match mode {
-                    Mode::Idle => {
+                    Mode::Idle | Mode::Pulse(_) => {
                         let b = Bounds::edge(&m);
                         if !b.contains(p.x, p.y, SENSOR) {
                             travelled = true;
-                        } else if travelled && b.place(&win, SENSOR).is_ok() {
-                            mode = Mode::Armed(b, b.device_anchor(p.y));
+                        } else if travelled {
+                            // Ends an effect early, and makes the strip take drops again.
+                            dismiss(&win, &mut mode);
+                            if b.place(&win, SENSOR).is_ok() {
+                                mode = Mode::Armed(b, b.device_anchor(p.y));
+                            }
                         }
                     }
                     Mode::Armed(b, _) if b.contains(p.x, p.y, SENSOR) => {}

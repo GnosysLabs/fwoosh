@@ -17,6 +17,10 @@ Includes everything in 0.2.3, which wasn't published on its own.
   switches for sounds, the animation and the desktop devices.
 - The connection light no longer stays on "connecting" when Fwoosh connected
   while its window was still loading.
+- If the relay refuses the reply when you save an incoming file, the offer
+  stays open so you can try again. Before, both devices kept waiting.
+- A partial file left by an interrupted transfer no longer blocks saving that
+  file again under the same name.
 
 ## 0.2.3
 
