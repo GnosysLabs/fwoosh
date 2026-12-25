@@ -1305,7 +1305,10 @@ async fn publish_file_signal_with_options(
     let base = state.ntfy_base.lock().await.clone();
     publish_sealed_clip(&base, topic, sealed, options)
         .await
-        .map_err(|e| format!("{title}: {e}"))
+        .map_err(|e| {
+            eprintln!("[transfer] {title} not sent: {e}");
+            e
+        })
 }
 
 fn spawn_offer_responsiveness_hint(

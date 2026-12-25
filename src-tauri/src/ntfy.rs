@@ -392,7 +392,7 @@ impl std::fmt::Display for NtfyError {
             Self::WebSocket(e) => write!(f, "websocket: {e}"),
             Self::BadStatus(429, _) => write!(
                 f,
-                "the relay is turning messages away because too many were sent from this network. Try again later"
+                "The relay is turning messages away because too many were sent from this network. Try again later"
             ),
             Self::BadStatus(code, body) => write!(f, "relay returned {code}: {body}"),
             Self::BadMessage(m) => write!(f, "bad message: {m}"),
